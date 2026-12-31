@@ -45,7 +45,7 @@ graph TD
 - **静的IPを使わない理由**: Always Freeでは停止中のインスタンスに紐づく未使用静的IPに課金が発生するため、エフェメラル動的外部IPを採用。
 - **自己修復DDNS**: 起動時にGCEメタデータサーバー（`Metadata-Flavor: Google`）から外部IPを取得し、Cloudflare APIで`alwaysfree.krmtn.org`（`Proxied: true`）を自動更新。
 - **DNS反映確認付き起動通知**:
-  `minecraft01`起動時に`minecraft.krmtn.org`（`Proxied: false`）を更新後、公開DNS（`1.1.1.1`）で名前解決の伝播を確認してから起動操作者へ`@メンション`通知を送信し、DNSキャッシュ遅延による接続失敗を防ぐ。
+  `minecraft01`起動時に`minecraft.krmtn.org`（`Proxied: false`, `TTL: 60秒`）を更新後、公開DNS（`1.1.1.1`）で名前解決の伝播を確認してから起動操作者へ`@メンション`通知を送信し、DNSキャッシュ遅延による接続失敗を防ぐ。
 
 ---
 
@@ -128,7 +128,7 @@ graph TD
 # 全モジュールのテストを一括実行
 make test
 
-# モジュール別: Minecraft Controller (Go Bot: 13件)
+# モジュール別: Minecraft Controller (Go Bot: 14件)
 make test-minecraft-controller
 
 # モジュール別: マネーフォワードME to BigQuery (Python & Shell)
