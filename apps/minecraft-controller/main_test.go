@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudflare/cloudflare-go"
 )
 
 func TestSanitizeMinecraftCommand(t *testing.T) {
@@ -529,4 +531,227 @@ func TestWaitForBedrockServerReadyWithRunner(t *testing.T) {
 			t.Errorf("error %q should include last status 'WAITING:world_loading'", err.Error())
 		}
 	})
+}
+
+func TestUpdateMinecraftDNSWithAPI(t *testing.T) {
+	const (
+		testZoneID   = "zone-123"
+		testRecordID = "rec-456"
+		recordName   = "minecraft.krmtn.org"
+	)
+
+	tests := []struct {
+		name            string
+		existingRecords []map[string]interface{}
+		targetIP        string
+		wantMethod      string
+		wantPath        string
+		wantBodyCheck   func(t *testing.T, body map[string]interface{})
+	}{
+		{
+			name: "UpdatesExistingRecordWithTTL60OnIPChange",
+			existingRecords: []map[string]interface{}{
+				{
+					"id":      testRecordID,
+					"type":    "A",
+					"name":    recordName,
+					"content": "34.84.100.1",
+					"ttl":     1,
+					"proxied": false,
+				},
+			},
+			targetIP:   "34.84.126.40",
+			wantMethod: http.MethodPatch,
+			wantPath:   "/zones/" + testZoneID + "/dns_records/" + testRecordID,
+			wantBodyCheck: func(t *testing.T, body map[string]interface{}) {
+				t.Helper()
+				if body["content"] != "34.84.126.40" {
+					t.Errorf("content = %v, want %q", body["content"], "34.84.126.40")
+				}
+				if body["ttl"] != float64(MinecraftDNSTTL) {
+					t.Errorf("ttl = %v, want %d", body["ttl"], MinecraftDNSTTL)
+				}
+				if body["proxied"] != false {
+					t.Errorf("proxied = %v, want false", body["proxied"])
+				}
+			},
+		},
+		{
+			name: "UpdatesExistingRecordWhenTTLIsAutoEvenIfIPUnchanged",
+			existingRecords: []map[string]interface{}{
+				{
+					"id":      testRecordID,
+					"type":    "A",
+					"name":    recordName,
+					"content": "34.84.126.40",
+					"ttl":     1,
+					"proxied": false,
+				},
+			},
+			targetIP:   "34.84.126.40",
+			wantMethod: http.MethodPatch,
+			wantPath:   "/zones/" + testZoneID + "/dns_records/" + testRecordID,
+			wantBodyCheck: func(t *testing.T, body map[string]interface{}) {
+				t.Helper()
+				if body["ttl"] != float64(MinecraftDNSTTL) {
+					t.Errorf("ttl = %v, want %d", body["ttl"], MinecraftDNSTTL)
+				}
+			},
+		},
+		{
+			name: "UpdatesExistingRecordWhenProxiedIsTrue",
+			existingRecords: []map[string]interface{}{
+				{
+					"id":      testRecordID,
+					"type":    "A",
+					"name":    recordName,
+					"content": "34.84.126.40",
+					"ttl":     MinecraftDNSTTL,
+					"proxied": true,
+				},
+			},
+			targetIP:   "34.84.126.40",
+			wantMethod: http.MethodPatch,
+			wantPath:   "/zones/" + testZoneID + "/dns_records/" + testRecordID,
+			wantBodyCheck: func(t *testing.T, body map[string]interface{}) {
+				t.Helper()
+				if body["proxied"] != false {
+					t.Errorf("proxied = %v, want false", body["proxied"])
+				}
+				if body["ttl"] != float64(MinecraftDNSTTL) {
+					t.Errorf("ttl = %v, want %d", body["ttl"], MinecraftDNSTTL)
+				}
+			},
+		},
+		{
+			name: "SkipsUpdateWhenRecordAlreadyMatches",
+			existingRecords: []map[string]interface{}{
+				{
+					"id":      testRecordID,
+					"type":    "A",
+					"name":    recordName,
+					"content": "34.84.126.40",
+					"ttl":     MinecraftDNSTTL,
+					"proxied": false,
+				},
+			},
+			targetIP:   "34.84.126.40",
+			wantMethod: "",
+		},
+		{
+			name:            "CreatesRecordWithTTL60WhenMissing",
+			existingRecords: []map[string]interface{}{},
+			targetIP:        "34.84.126.40",
+			wantMethod:      http.MethodPost,
+			wantPath:        "/zones/" + testZoneID + "/dns_records",
+			wantBodyCheck: func(t *testing.T, body map[string]interface{}) {
+				t.Helper()
+				if body["name"] != recordName {
+					t.Errorf("name = %v, want %q", body["name"], recordName)
+				}
+				if body["type"] != "A" {
+					t.Errorf("type = %v, want %q", body["type"], "A")
+				}
+				if body["content"] != "34.84.126.40" {
+					t.Errorf("content = %v, want %q", body["content"], "34.84.126.40")
+				}
+				if body["ttl"] != float64(MinecraftDNSTTL) {
+					t.Errorf("ttl = %v, want %d", body["ttl"], MinecraftDNSTTL)
+				}
+				if body["proxied"] != false {
+					t.Errorf("proxied = %v, want false", body["proxied"])
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mutCallCount int
+				gotMethod    string
+				gotPath      string
+				gotBody      map[string]interface{}
+			)
+
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet && r.URL.Path == "/zones/"+testZoneID+"/dns_records" {
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{
+						"success":  true,
+						"errors":   []interface{}{},
+						"messages": []interface{}{},
+						"result":   tt.existingRecords,
+						"result_info": map[string]interface{}{
+							"page":        1,
+							"per_page":    100,
+							"count":       len(tt.existingRecords),
+							"total_count": len(tt.existingRecords),
+							"total_pages": 1,
+						},
+					})
+					return
+				}
+
+				if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+					mutCallCount++
+					gotMethod = r.Method
+					gotPath = r.URL.Path
+					if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+						t.Errorf("failed to decode request body: %v", err)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{
+						"success":  true,
+						"errors":   []interface{}{},
+						"messages": []interface{}{},
+						"result": map[string]interface{}{
+							"id":      testRecordID,
+							"type":    "A",
+							"name":    recordName,
+							"content": tt.targetIP,
+							"ttl":     MinecraftDNSTTL,
+							"proxied": false,
+						},
+					})
+					return
+				}
+
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+			}))
+			defer mockServer.Close()
+
+			api, err := cloudflare.NewWithAPIToken("test-token", cloudflare.BaseURL(mockServer.URL))
+			if err != nil {
+				t.Fatalf("cloudflare.NewWithAPIToken() error: %v", err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			if err := updateMinecraftDNSWithAPI(ctx, api, testZoneID, tt.targetIP); err != nil {
+				t.Fatalf("updateMinecraftDNSWithAPI() unexpected error: %v", err)
+			}
+
+			if tt.wantMethod == "" {
+				if mutCallCount != 0 {
+					t.Errorf("expected no mutation request, got %d (%s %s)", mutCallCount, gotMethod, gotPath)
+				}
+				return
+			}
+
+			if mutCallCount != 1 {
+				t.Fatalf("expected 1 mutation request, got %d", mutCallCount)
+			}
+			if gotMethod != tt.wantMethod {
+				t.Errorf("method = %q, want %q", gotMethod, tt.wantMethod)
+			}
+			if gotPath != tt.wantPath {
+				t.Errorf("path = %q, want %q", gotPath, tt.wantPath)
+			}
+			if tt.wantBodyCheck != nil {
+				tt.wantBodyCheck(t, gotBody)
+			}
+		})
+	}
 }
