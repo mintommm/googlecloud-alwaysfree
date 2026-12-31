@@ -373,7 +373,10 @@ func updateSelfDDNS() {
 	log.Printf("【自己修復 DDNS 完了】alwaysfree.krmtn.org -> %s (Proxied: true)", ip)
 }
 
-// Bedrock uses UDP 19132, which Cloudflare proxy does not forward on standard plans; Proxied=false routes traffic directly to the ephemeral IP.
+const MinecraftDNSTTL = 60
+
+// Bedrock uses UDP 19132 (and NetherNet TCP 19132), which Cloudflare proxy does not forward on standard plans; Proxied=false routes traffic directly to the ephemeral IP.
+// Explicitly set TTL=60 (Cloudflare's minimum non-Enterprise TTL for DNS-only records) instead of Auto (300s) to minimize stale client DNS caches (e.g., Windows Dnscache) after IP changes.
 func updateMinecraftDNS(ip string) error {
 	if CFAPIToken == "" || CFZoneID == "" {
 		return nil
@@ -387,7 +390,11 @@ func updateMinecraftDNS(ip string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	records, _, err := api.ListDNSRecords(ctx, cloudflare.ZoneIdentifier(CFZoneID), cloudflare.ListDNSRecordsParams{
+	return updateMinecraftDNSWithAPI(ctx, api, CFZoneID, ip)
+}
+
+func updateMinecraftDNSWithAPI(ctx context.Context, api *cloudflare.API, zoneID, ip string) error {
+	records, _, err := api.ListDNSRecords(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.ListDNSRecordsParams{
 		Name: "minecraft.krmtn.org",
 		Type: "A",
 	})
@@ -397,23 +404,26 @@ func updateMinecraftDNS(ip string) error {
 
 	proxied := false
 	if len(records) > 0 {
-		if records[0].Content == ip {
+		isUnproxied := records[0].Proxied == nil || !*records[0].Proxied
+		if records[0].Content == ip && records[0].TTL == MinecraftDNSTTL && isUnproxied {
 			return nil
 		}
-		_, err = api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(CFZoneID), cloudflare.UpdateDNSRecordParams{
+		_, err = api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.UpdateDNSRecordParams{
 			ID:      records[0].ID,
 			Type:    "A",
 			Name:    "minecraft.krmtn.org",
 			Content: ip,
+			TTL:     MinecraftDNSTTL,
 			Proxied: &proxied,
 		})
 		return err
 	}
 
-	_, err = api.CreateDNSRecord(ctx, cloudflare.ZoneIdentifier(CFZoneID), cloudflare.CreateDNSRecordParams{
+	_, err = api.CreateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.CreateDNSRecordParams{
 		Type:    "A",
 		Name:    "minecraft.krmtn.org",
 		Content: ip,
+		TTL:     MinecraftDNSTTL,
 		Proxied: &proxied,
 	})
 	return err
