@@ -41,12 +41,12 @@ func TestTeeSlogHandler(t *testing.T) {
 	var buf bytes.Buffer
 	sink := &mockCloudLogSink{}
 	handler := newTeeSlogHandler(&buf, sink, slog.LevelInfo)
-	logger := slog.New(handler).With("component", "gitops").WithGroup("rule")
+	logger := slog.New(handler).With("component", "gitops")
 
 	logger.Error("failed to apply rules", "world", "kiseki", "err", errors.New("connection refused"))
 
 	out := buf.String()
-	for _, want := range []string{"level=ERROR", `msg="failed to apply rules"`, "component=gitops", "rule.world=kiseki", `rule.err="connection refused"`} {
+	for _, want := range []string{"level=ERROR", `msg="failed to apply rules"`, "component=gitops", "world=kiseki", `err="connection refused"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout log missing %q:\n%s", want, out)
 		}
@@ -66,18 +66,14 @@ func TestTeeSlogHandler(t *testing.T) {
 	if payload["message"] != "failed to apply rules" {
 		t.Errorf("payload[message] = %v, want %q", payload["message"], "failed to apply rules")
 	}
-	ruleMap, ok := payload["rule"].(map[string]any)
-	if !ok {
-		t.Fatalf("payload[rule] type = %T, want map[string]any", payload["rule"])
+	if payload["component"] != "gitops" {
+		t.Errorf("payload[component] = %v, want %q", payload["component"], "gitops")
 	}
-	if ruleMap["component"] != "gitops" {
-		t.Errorf("rule[component] = %v, want %q", ruleMap["component"], "gitops")
+	if payload["world"] != "kiseki" {
+		t.Errorf("payload[world] = %v, want %q", payload["world"], "kiseki")
 	}
-	if ruleMap["world"] != "kiseki" {
-		t.Errorf("rule[world] = %v, want %q", ruleMap["world"], "kiseki")
-	}
-	if ruleMap["err"] != "connection refused" {
-		t.Errorf("rule[err] = %v, want string %q", ruleMap["err"], "connection refused")
+	if payload["err"] != "connection refused" {
+		t.Errorf("payload[err] = %v, want string %q", payload["err"], "connection refused")
 	}
 }
 

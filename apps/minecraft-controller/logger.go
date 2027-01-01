@@ -25,7 +25,6 @@ type teeSlogHandler struct {
 	sink   cloudLogSink
 	level  slog.Level
 	attrs  []slog.Attr
-	groups []string
 }
 
 func newTeeSlogHandler(out io.Writer, sink cloudLogSink, level slog.Level) *teeSlogHandler {
@@ -49,17 +48,11 @@ func (h *teeSlogHandler) Handle(ctx context.Context, r slog.Record) error {
 	payload := map[string]any{
 		"message": r.Message,
 	}
-	target := payload
-	for _, g := range h.groups {
-		next := make(map[string]any)
-		target[g] = next
-		target = next
-	}
 	for _, a := range h.attrs {
-		addAttrToMap(target, a)
+		addAttrToMap(payload, a)
 	}
 	r.Attrs(func(a slog.Attr) bool {
-		addAttrToMap(target, a)
+		addAttrToMap(payload, a)
 		return true
 	})
 
@@ -80,7 +73,6 @@ func (h *teeSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		sink:   h.sink,
 		level:  h.level,
 		attrs:  merged,
-		groups: slices.Clone(h.groups),
 	}
 }
 
@@ -88,39 +80,20 @@ func (h *teeSlogHandler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
 	}
-	groups := slices.Clone(h.groups)
-	groups = append(groups, name)
 	return &teeSlogHandler{
 		stdout: h.stdout.WithGroup(name),
 		sink:   h.sink,
 		level:  h.level,
 		attrs:  slices.Clone(h.attrs),
-		groups: groups,
 	}
 }
 
 func addAttrToMap(dst map[string]any, a slog.Attr) {
 	a.Value = a.Value.Resolve()
-	if a.Equal(slog.Attr{}) {
+	if a.Key == "" {
 		return
 	}
 	switch a.Value.Kind() {
-	case slog.KindGroup:
-		attrs := a.Value.Group()
-		if len(attrs) == 0 {
-			return
-		}
-		if a.Key == "" {
-			for _, sub := range attrs {
-				addAttrToMap(dst, sub)
-			}
-			return
-		}
-		nested := make(map[string]any, len(attrs))
-		for _, sub := range attrs {
-			addAttrToMap(nested, sub)
-		}
-		dst[a.Key] = nested
 	case slog.KindAny:
 		v := a.Value.Any()
 		if err, ok := v.(error); ok {
