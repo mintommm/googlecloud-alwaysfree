@@ -28,8 +28,6 @@ type rawMetricsSample struct {
 	hasMemTotalKB          bool
 	memAvailKB             uint64
 	hasMemAvailKB          bool
-	memFreeKB              uint64
-	hasMemFreeKB           bool
 	memBuffersKB           uint64
 	hasMemBuffersKB        bool
 	memCachedKB            uint64
@@ -95,32 +93,25 @@ func buildMetricsScript(intervalSec, duEveryN int, once bool) string {
 	}
 
 	const header = `DISK_TARGET="/mnt/stateful_partition"
-[ -d "$DISK_TARGET" ] || DISK_TARGET="/"
-AWK_BIN=$(command -v awk 2>/dev/null || echo awk)
 DATA_DIR=$(sudo docker volume inspect --format '{{.Mountpoint}}' minecraft-data 2>/dev/null || echo "/var/lib/docker/volumes/minecraft-data/_data")
 
 emit_sample() {
   RUN_DU="$1"
   ITER="$2"
 
-  TS_MS=$(date +%s%3N 2>/dev/null || true)
-  case "$TS_MS" in
-    ''|*[!0-9]*) TS_MS="$(date +%s)000" ;;
-  esac
+  TS_MS=$(date +%s%3N)
 
   MEM_TOTAL_KB=""
   MEM_AVAIL_KB=""
-  MEM_FREE_KB=""
   MEM_BUFFERS_KB=""
   MEM_CACHED_KB=""
-  read -r MEM_TOTAL_KB MEM_AVAIL_KB MEM_FREE_KB MEM_BUFFERS_KB MEM_CACHED_KB < <(awk '
+  read -r MEM_TOTAL_KB MEM_AVAIL_KB MEM_BUFFERS_KB MEM_CACHED_KB < <(awk '
     /^MemTotal:/     { mt=$2 }
-    /^MemFree:/      { mf=$2 }
     /^MemAvailable:/ { ma=$2 }
     /^Buffers:/      { mb=$2 }
     /^Cached:/       { mc=$2 }
     /^SReclaimable:/ { sr=$2 }
-    END { printf "%d %d %d %d %d\n", mt+0, ma+0, mf+0, mb+0, mc+sr+0 }
+    END { printf "%d %d %d %d\n", mt+0, ma+0, mb+0, mc+sr+0 }
   ' /proc/meminfo 2>/dev/null || true)
 
   LOAD1=""
@@ -136,7 +127,6 @@ emit_sample() {
 
   HOST_DISK_WRITE_BYTES=$(awk '$3 ~ /^(sd[a-z]|vd[a-z]|nvme[0-9]+n[0-9]+)$/ { w += $10 } END { printf "%.0f\n", w * 512 }' /proc/diskstats 2>/dev/null || true)
 
-  CG=""
   C_PID=""
   C_RUNNING=""
   C_OOM_KILLED=""
@@ -153,8 +143,7 @@ emit_sample() {
   case "$C_PID" in
     ''|*[!0-9]*|0) ;;
     *)
-      CG_CONTENT=$(sudo cat "/proc/$C_PID/cgroup" 2>/dev/null || true)
-      V2_REL=$(printf '%s\n' "$CG_CONTENT" | awk -F: '$1=="0" { print $3; exit }')
+      V2_REL=$(sudo cat "/proc/$C_PID/cgroup" 2>/dev/null | awk -F: '$1=="0" { print $3; exit }' || true)
       if [ -n "$V2_REL" ] && [ -r "/sys/fs/cgroup${V2_REL}/memory.current" ]; then
         CG="/sys/fs/cgroup${V2_REL}"
         C_MEM_CURRENT_BYTES=$(cat "$CG/memory.current" 2>/dev/null || true)
@@ -167,98 +156,31 @@ emit_sample() {
         [ "$C_MEM_INACTIVE_FILE_BYTES" = "-" ] && C_MEM_INACTIVE_FILE_BYTES=""
         C_CPU_USEC=$(awk '$1=="usage_usec" { print $2; exit }' "$CG/cpu.stat" 2>/dev/null || true)
         C_PIDS=$(cat "$CG/pids.current" 2>/dev/null || true)
-      else
-        MEM_REL=$(printf '%s\n' "$CG_CONTENT" | awk -F: '$2 ~ /(^|,)memory(,|$)/ { print $3; exit }')
-        if [ -n "$MEM_REL" ] && [ -r "/sys/fs/cgroup/memory${MEM_REL}/memory.usage_in_bytes" ]; then
-          C_MEM_CURRENT_BYTES=$(cat "/sys/fs/cgroup/memory${MEM_REL}/memory.usage_in_bytes" 2>/dev/null || true)
-          read -r C_MEM_ANON_BYTES C_MEM_INACTIVE_FILE_BYTES < <(awk '
-            $1=="total_rss"           { tr=$2 }
-            $1=="rss"                 { r=$2 }
-            $1=="total_inactive_file" { tf=$2 }
-            $1=="inactive_file"       { f=$2 }
-            END {
-              a = (tr!="" ? tr : r)
-              inf = (tf!="" ? tf : f)
-              print (a!=""?a:"-"), (inf!=""?inf:"-")
-            }
-          ' "/sys/fs/cgroup/memory${MEM_REL}/memory.stat" 2>/dev/null || echo "- -")
-          [ "$C_MEM_ANON_BYTES" = "-" ] && C_MEM_ANON_BYTES=""
-          [ "$C_MEM_INACTIVE_FILE_BYTES" = "-" ] && C_MEM_INACTIVE_FILE_BYTES=""
-        fi
-        CPU_REL=$(printf '%s\n' "$CG_CONTENT" | awk -F: '$2 ~ /(^|,)cpuacct(,|$)/ { print $3; exit }')
-        CPU_CTRL=$(printf '%s\n' "$CG_CONTENT" | awk -F: '$2 ~ /(^|,)cpuacct(,|$)/ { print $2; exit }')
-        if [ -n "$CPU_REL" ]; then
-          CPU_DIR="/sys/fs/cgroup/${CPU_CTRL}${CPU_REL}"
-          [ -r "$CPU_DIR/cpuacct.usage" ] || CPU_DIR="/sys/fs/cgroup/cpuacct${CPU_REL}"
-          if [ -r "$CPU_DIR/cpuacct.usage" ]; then
-            C_CPU_USEC=$(awk '{ printf "%.0f\n", $1 / 1000 }' "$CPU_DIR/cpuacct.usage" 2>/dev/null || true)
-          fi
-        fi
-        PIDS_REL=$(printf '%s\n' "$CG_CONTENT" | awk -F: '$2 ~ /(^|,)pids(,|$)/ { print $3; exit }')
-        if [ -n "$PIDS_REL" ] && [ -r "/sys/fs/cgroup/pids${PIDS_REL}/pids.current" ]; then
-          C_PIDS=$(cat "/sys/fs/cgroup/pids${PIDS_REL}/pids.current" 2>/dev/null || true)
-        fi
       fi
       ;;
   esac
 
-  PROC_IO=$(ls /proc 2>/dev/null | sudo "$AWK_BIN" '
-    /^[0-9]+$/ {
-      pid = $0
-      io = "/proc/" pid "/io"
-      wb = -1
-      while ((getline line < io) > 0) {
-        if (line ~ /^write_bytes:/) {
-          split(line, f, " ")
-          wb = f[2] + 0
+  PROC_IO=$(sudo bash -c '
+    LC_ALL=C
+    for d in /proc/[0-9]*; do
+      [ -r "$d/io" ] || continue
+      wb=""
+      while read -r k v; do
+        if [ "$k" = "write_bytes:" ]; then
+          wb="$v"
           break
-        }
-      }
-      close(io)
-      if (wb > 0) {
-        cf = "/proc/" pid "/comm"
-        name = "?"
-        if ((getline cname < cf) > 0) name = cname
-        close(cf)
-        gsub(/[^a-zA-Z0-9._-]/, "_", name)
-        printf "%s:%s:%.0f,", pid, name, wb
-      }
-    }
+        fi
+      done 2>/dev/null < "$d/io" || continue
+      case "$wb" in
+        ""|0|*[!0-9]*) continue ;;
+      esac
+      cname="?"
+      IFS= read -r cname 2>/dev/null < "$d/comm" || cname="?"
+      cname="${cname//[^a-zA-Z0-9._-]/_}"
+      [ -n "$cname" ] || cname="?"
+      printf "%s:%s:%s," "${d#/proc/}" "$cname" "$wb"
+    done
   ' 2>/dev/null || true)
-
-  if [ -z "$PROC_IO" ]; then
-    PROC_IO=$(
-      for d in /sys/fs/cgroup/system.slice/* /sys/fs/cgroup/docker/*; do
-        [ -r "$d/io.stat" ] && printf '%s\n' "$d"
-      done | awk -v mc_cg="$CG" '
-        {
-          dir = $0
-          f = dir "/io.stat"
-          wb = 0
-          while ((getline line < f) > 0) {
-            n = split(line, a, " ")
-            for (i = 2; i <= n; i++) {
-              if (a[i] ~ /^wbytes=/) {
-                sub(/^wbytes=/, "", a[i])
-                wb += a[i] + 0
-              }
-            }
-          }
-          close(f)
-          if (wb > 0) {
-            if (mc_cg != "" && dir == mc_cg) {
-              name = "minecraft-bedrock"
-            } else {
-              name = dir
-              sub(/^.*\//, "", name)
-              gsub(/[^a-zA-Z0-9._-]/, "_", name)
-            }
-            printf "cg:%s:%.0f,", name, wb
-          }
-        }
-      ' 2>/dev/null || true
-    )
-  fi
 
   WORLD_ID=""
   if sudo test -f "$DATA_DIR/server.properties" 2>/dev/null; then
@@ -273,9 +195,9 @@ emit_sample() {
     WORLD_KB=$(sudo du -sk "$DATA_DIR/worlds/$WORLD_ID" 2>/dev/null | awk '{print $1}' || true)
   fi
 
-  printf 'METRICS_LINE iter=%s ts_ms=%s world=%s mem_total_kb=%s mem_avail_kb=%s mem_free_kb=%s mem_buffers_kb=%s mem_cached_kb=%s load1=%s load5=%s load15=%s disk_total_kb=%s disk_used_kb=%s disk_avail_kb=%s disk_used_pct=%s host_disk_write_bytes=%s c_running=%s c_oom_killed=%s c_restarts=%s c_mem_current_bytes=%s c_mem_anon_bytes=%s c_mem_inactive_file_bytes=%s c_cpu_usec=%s c_pids=%s world_kb=%s proc_io=%s\n' \
+  printf 'METRICS_LINE iter=%s ts_ms=%s world=%s mem_total_kb=%s mem_avail_kb=%s mem_buffers_kb=%s mem_cached_kb=%s load1=%s load5=%s load15=%s disk_total_kb=%s disk_used_kb=%s disk_avail_kb=%s disk_used_pct=%s host_disk_write_bytes=%s c_running=%s c_oom_killed=%s c_restarts=%s c_mem_current_bytes=%s c_mem_anon_bytes=%s c_mem_inactive_file_bytes=%s c_cpu_usec=%s c_pids=%s world_kb=%s proc_io=%s\n' \
     "$ITER" "$TS_MS" "$WORLD_ID" \
-    "$MEM_TOTAL_KB" "$MEM_AVAIL_KB" "$MEM_FREE_KB" "$MEM_BUFFERS_KB" "$MEM_CACHED_KB" \
+    "$MEM_TOTAL_KB" "$MEM_AVAIL_KB" "$MEM_BUFFERS_KB" "$MEM_CACHED_KB" \
     "$LOAD1" "$LOAD5" "$LOAD15" \
     "$DISK_TOTAL_KB" "$DISK_USED_KB" "$DISK_AVAIL_KB" "$DISK_USED_PCT" \
     "$HOST_DISK_WRITE_BYTES" \
@@ -351,11 +273,6 @@ func parseMetricsLine(line string) (*rawMetricsSample, bool) {
 			if v, err := strconv.ParseUint(val, 10, 64); err == nil {
 				sample.memAvailKB = v
 				sample.hasMemAvailKB = true
-			}
-		case "mem_free_kb":
-			if v, err := strconv.ParseUint(val, 10, 64); err == nil {
-				sample.memFreeKB = v
-				sample.hasMemFreeKB = true
 			}
 		case "mem_buffers_kb":
 			if v, err := strconv.ParseUint(val, 10, 64); err == nil {

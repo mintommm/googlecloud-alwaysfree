@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,15 +27,12 @@ func TestBuildMetricsScript(t *testing.T) {
 	streamScript := buildMetricsScript(metricsSampleIntervalSec, metricsDiskUsageEveryN, false)
 	for _, want := range []string{
 		"/mnt/stateful_partition",
-		`AWK_BIN=$(command -v awk`,
-		`sudo "$AWK_BIN"`,
-		"/sys/fs/cgroup/system.slice/*",
-		"/sys/fs/cgroup/docker/*",
-		"io.stat",
+		"sudo bash -c",
+		"/proc/[0-9]*",
+		"write_bytes:",
 		"ITER % 5",
 		"read -r -t 60 _",
 		`if [ "$rc" -ne 0 ] && [ "$rc" -le 128 ]; then`,
-		"getline",
 		"METRICS_LINE",
 		"while true; do",
 	} {
@@ -44,13 +43,16 @@ func TestBuildMetricsScript(t *testing.T) {
 	if strings.Contains(streamScript, "if ! read -r -t") {
 		t.Errorf("stream script must not negate read -r -t exit code")
 	}
+	if strings.Contains(streamScript, "getline") {
+		t.Errorf("stream script must not use awk getline redirection (blocked by COS mawk sandbox mode)")
+	}
 
 	onceScript := buildMetricsScript(metricsSampleIntervalSec, metricsDiskUsageEveryN, true)
 	for _, want := range []string{
 		"/mnt/stateful_partition",
-		`sudo "$AWK_BIN"`,
-		"io.stat",
-		"getline",
+		"sudo bash -c",
+		"/proc/[0-9]*",
+		"write_bytes:",
 		"METRICS_LINE",
 		"emit_sample 1 0",
 	} {
@@ -60,6 +62,9 @@ func TestBuildMetricsScript(t *testing.T) {
 	}
 	if strings.Contains(onceScript, "while true; do") {
 		t.Errorf("once script should not contain streaming loop")
+	}
+	if strings.Contains(onceScript, "getline") {
+		t.Errorf("once script must not use awk getline redirection (blocked by COS mawk sandbox mode)")
 	}
 
 	for name, script := range map[string]string{
@@ -108,11 +113,67 @@ func TestBuildMetricsScript(t *testing.T) {
 			t.Errorf("expected loop to continue across timeout and emit sample:0 and sample:1, got %q", out.String())
 		}
 	})
+
+	t.Run("BashProcIO", func(t *testing.T) {
+		start := strings.Index(streamScript, "  PROC_IO=$(sudo bash -c '")
+		end := strings.Index(streamScript, "\n\n  WORLD_ID=\"\"")
+		if start < 0 || end < 0 || end <= start {
+			t.Fatalf("could not locate PROC_IO block in generated script (start=%d end=%d)", start, end)
+		}
+		rawBlock := streamScript[start:end]
+
+		writeFile := func(t *testing.T, path, content string) {
+			t.Helper()
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatalf("MkdirAll %s: %v", path, err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatalf("WriteFile %s: %v", path, err)
+			}
+		}
+
+		procDir := filepath.Join(t.TempDir(), "proc")
+		writeFile(t, filepath.Join(procDir, "980", "io"), "rchar: 100\nwrite_bytes: 368640\n")
+		writeFile(t, filepath.Join(procDir, "980", "comm"), "fluent-bit\n")
+		writeFile(t, filepath.Join(procDir, "265", "io"), "write_bytes: 36864\n")
+		writeFile(t, filepath.Join(procDir, "265", "comm"), "jbd2/sda1-8\n")
+		writeFile(t, filepath.Join(procDir, "80", "io"), "write_bytes: 4096\n")
+		writeFile(t, filepath.Join(procDir, "80", "comm"), "kworker/1:11H-kverityd\n")
+		writeFile(t, filepath.Join(procDir, "10", "io"), "write_bytes: 0\n")
+		writeFile(t, filepath.Join(procDir, "10", "comm"), "idle-proc\n")
+		writeFile(t, filepath.Join(procDir, "99", "comm"), "no-io-file\n")
+
+		adapted := strings.Replace(rawBlock, "sudo bash -c", "bash -c", 1)
+		adapted = strings.ReplaceAll(adapted, "/proc/[0-9]*", procDir+"/[0-9]*")
+		adapted = strings.ReplaceAll(adapted, `"${d#/proc/}"`, `"${d#`+procDir+`/}"`)
+		cmd := exec.Command("bash", "-c", adapted+"\nprintf '%s' \"$PROC_IO\"\n")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash execution failed: %v\noutput: %s", err, string(out))
+		}
+
+		sample, ok := parseMetricsLine("METRICS_LINE iter=0 ts_ms=1798780000000 proc_io=" + string(out))
+		if !ok {
+			t.Fatalf("parseMetricsLine failed for output %q", string(out))
+		}
+		if len(sample.procWriteBytes) != 3 {
+			t.Fatalf("got %d procWriteBytes entries (%v), want 3", len(sample.procWriteBytes), sample.procWriteBytes)
+		}
+		if got := sample.procWriteBytes["980:fluent-bit"]; got != 368640 {
+			t.Errorf("980:fluent-bit = %d, want 368640", got)
+		}
+		if got := sample.procWriteBytes["265:jbd2_sda1-8"]; got != 36864 {
+			t.Errorf("265:jbd2_sda1-8 = %d, want 36864", got)
+		}
+		if got := sample.procWriteBytes["80:kworker_1_11H-kverityd"]; got != 4096 {
+			t.Errorf("80:kworker_1_11H-kverityd = %d, want 4096", got)
+		}
+	})
 }
 
 func TestParseMetricsLine(t *testing.T) {
 	t.Run("ValidFullLine", func(t *testing.T) {
-		line := "METRICS_LINE iter=0 ts_ms=1798780000000 world=kiseki mem_total_kb=2020000 mem_avail_kb=1024000 mem_free_kb=512000 mem_buffers_kb=65536 mem_cached_kb=450560 load1=0.25 load5=0.18 load15=0.12 disk_total_kb=8388608 disk_used_kb=4194304 disk_avail_kb=4194304 disk_used_pct=50 host_disk_write_bytes=104857600 c_running=true c_oom_killed=false c_restarts=1 c_mem_current_bytes=734003200 c_mem_anon_bytes=524288000 c_mem_inactive_file_bytes=209715200 c_cpu_usec=60000000 c_pids=18 world_kb=40960 proc_io=101:fluent-bit:52428800,202:bedrock_server:10485760,"
+		line := "METRICS_LINE iter=0 ts_ms=1798780000000 world=kiseki mem_total_kb=2020000 mem_avail_kb=1024000 mem_buffers_kb=65536 mem_cached_kb=450560 load1=0.25 load5=0.18 load15=0.12 disk_total_kb=8388608 disk_used_kb=4194304 disk_avail_kb=4194304 disk_used_pct=50 host_disk_write_bytes=104857600 c_running=true c_oom_killed=false c_restarts=1 c_mem_current_bytes=734003200 c_mem_anon_bytes=524288000 c_mem_inactive_file_bytes=209715200 c_cpu_usec=60000000 c_pids=18 world_kb=40960 proc_io=101:fluent-bit:52428800,202:bedrock_server:10485760,"
 		s, ok := parseMetricsLine(line)
 		if !ok {
 			t.Fatal("expected parseMetricsLine to succeed")
@@ -163,28 +224,6 @@ func TestParseMetricsLine(t *testing.T) {
 		}
 		if len(s.procWriteBytes) != 1 || s.procWriteBytes["101:fluent-bit"] != 1024 {
 			t.Errorf("unexpected procWriteBytes: %v", s.procWriteBytes)
-		}
-	})
-
-	t.Run("CgroupFallbackTokens", func(t *testing.T) {
-		line := "METRICS_LINE iter=0 ts_ms=1798780000000 world=kiseki proc_io=cg:fluent-bit.service:10485760,cg:minecraft-bedrock:2097152,"
-		s, ok := parseMetricsLine(line)
-		if !ok {
-			t.Fatal("expected parseMetricsLine to succeed for cgroup fallback tokens")
-		}
-		if s.procWriteBytes["cg:fluent-bit.service"] != 10485760 {
-			t.Errorf("procWriteBytes[cg:fluent-bit.service] = %d, want 10485760", s.procWriteBytes["cg:fluent-bit.service"])
-		}
-		if s.procWriteBytes["cg:minecraft-bedrock"] != 2097152 {
-			t.Errorf("procWriteBytes[cg:minecraft-bedrock] = %d, want 2097152", s.procWriteBytes["cg:minecraft-bedrock"])
-		}
-		var tracker metricsTracker
-		m := attrsToMap(tracker.buildLogAttrs(s, "startup", 0, "kiseki"))
-		if m["top_cum_write_proc"] != "fluent-bit.service" || m["top_cum_write_mb"] != 10.0 {
-			t.Errorf("unexpected cumulative top writer from cgroup fallback: %v", m)
-		}
-		if m["top_cum_write_procs"] != "fluent-bit.service:10.0MB,minecraft-bedrock:2.0MB" {
-			t.Errorf("top_cum_write_procs = %v", m["top_cum_write_procs"])
 		}
 	})
 
