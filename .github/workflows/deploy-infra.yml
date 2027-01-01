@@ -6,7 +6,7 @@ on:
       - main
     paths:
       - 'infrastructure/**'
-      - 'apps/**'
+      - 'apps/moneyforwardme-to-bigquery/**'
       - '.github/workflows/deploy-infra.yml'
   workflow_dispatch:
 

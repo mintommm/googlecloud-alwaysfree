@@ -3,7 +3,11 @@ name: CI Tests
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'apps/moneyforwardme-to-bigquery/**'
+      - '.github/workflows/ci.yml'
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test-go:
@@ -21,12 +25,14 @@ jobs:
           cache-dependency-path: 'apps/minecraft-controller/go.sum'
 
       - name: Vet & Test
+        working-directory: apps/minecraft-controller
         run: |
-          go vet ./apps/minecraft-controller
-          GOWORK=off go -C apps/minecraft-controller test -race -v ./...
+          go vet ./...
+          go test -race -v ./...
 
       - name: Verify Cross-Build
-        run: GOOS=linux GOARCH=amd64 go build -o /dev/null ./apps/minecraft-controller
+        working-directory: apps/minecraft-controller
+        run: GOOS=linux GOARCH=amd64 go build -o /dev/null .
 
   test-moneyforwardme:
     name: Python & Shell (moneyforwardme-to-bigquery)

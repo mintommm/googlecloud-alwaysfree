@@ -21,7 +21,7 @@ test: test-minecraft-controller test-moneyforwardme-to-bigquery test-infra
 # ------------------------------------------------------------------------------
 test-minecraft-controller:
 	@echo "▶ Running Minecraft Controller (Go) tests..."
-	go test -v ./apps/minecraft-controller
+	go -C apps/minecraft-controller test -v ./...
 
 test-minecraft: test-minecraft-controller
 
