@@ -490,19 +490,30 @@ func executeOnlineBackupFlow() (string, error) {
 
 func executeOfflineBackupSequence(dg *discordgo.Session) {
 	worldID := resolveBackupTargetWorldID()
+	backupLogger := componentLogger("backup")
+	gceLogger := componentLogger("gce")
 
 	_, _ = executeRemoteCommandWithTimeout("sudo docker stop -t 10 minecraft-bedrock", 60*time.Second)
 	// Remove the container on shutdown so Docker's --restart=always does not briefly start the old container on next boot before minecraft-startup.sh runs.
 	_, _ = executeRemoteCommandWithTimeout("sudo docker rm -f minecraft-bedrock || true", 30*time.Second)
 	stopLogStream()
 
-	if backupScript, err := buildWorldBackupScript(GCPProjectID, worldID); err == nil {
-		_, _ = executeRemoteCommandWithTimeout(backupScript, 5*time.Minute)
+	backupScript, err := buildWorldBackupScript(GCPProjectID, worldID)
+	if err != nil {
+		backupLogger.Error("failed to build offline backup script", "world", worldID, "err", err)
+	} else if _, err := executeRemoteCommandWithTimeout(backupScript, 5*time.Minute); err != nil {
+		backupLogger.Error("offline world backup failed", "bucket", GCPProjectID+"-minecraft-backup", "world", worldID, "err", err)
+	} else {
+		backupLogger.Info("offline world backup uploaded", "bucket", GCPProjectID+"-minecraft-backup", "world", worldID, "object", "world-data-"+worldID+".tar.gz")
 	}
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer stopCancel()
-	_ = exec.CommandContext(stopCtx, "gcloud", "compute", "instances", "stop", InstanceName, "--zone="+Zone, "--quiet").Run()
+	if err := exec.CommandContext(stopCtx, "gcloud", "compute", "instances", "stop", InstanceName, "--zone="+Zone, "--quiet").Run(); err != nil {
+		gceLogger.Error("failed to stop GCE instance", "instance", InstanceName, "zone", Zone, "err", err)
+	} else {
+		gceLogger.Info("GCE instance stopped", "instance", InstanceName, "zone", Zone, "world", worldID)
+	}
 	if dg != nil && NotificationChannel != "" {
 		_, _ = dg.ChannelMessageSend(NotificationChannel, formatStopCompleteMessage(resolveWorldDisplayForID(worldID)))
 	}
