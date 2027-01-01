@@ -406,13 +406,21 @@ func parseServerPropertiesLevelName(content string) string {
 }
 
 // Read server.properties from the running container, or via a lightweight alpine mount if the container is currently stopped.
-func getServerPropertiesWorldID() string {
+func getServerPropertiesWorldIDWithErr() (string, error) {
 	cmd := `sudo docker exec minecraft-bedrock sh -c 'cat /data/server.properties 2>/dev/null' 2>/dev/null || sudo docker run --rm -v minecraft-data:/data:ro alpine sh -c 'cat /data/server.properties 2>/dev/null' 2>/dev/null || true`
 	out, err := executeRemoteCommandWithTimeout(cmd, 15*time.Second)
 	if err != nil {
+		return "", err
+	}
+	return parseServerPropertiesLevelName(out), nil
+}
+
+func getServerPropertiesWorldID() string {
+	worldID, err := getServerPropertiesWorldIDWithErr()
+	if err != nil {
 		return ""
 	}
-	return parseServerPropertiesLevelName(out)
+	return worldID
 }
 
 func resolveBackupTargetWorldID() string {

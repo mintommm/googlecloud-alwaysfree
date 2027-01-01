@@ -445,9 +445,23 @@ sudo google_metadata_script_runner startup`, world.ID, world.Seed)
 	return script, nil
 }
 
+func shouldSwitchWorld(currentWorldID, targetWorldID string, lookupErr error) (bool, error) {
+	if lookupErr != nil {
+		return false, fmt.Errorf("現在のワールド確認に失敗しました: %w", lookupErr)
+	}
+	if currentWorldID == targetWorldID {
+		return false, nil
+	}
+	return true, nil
+}
+
 func switchWorldIfNeeded(world *ResolvedWorldConfig, beforeSwitch func(prevWorldID string) error) (string, error) {
-	currentWorldID := getServerPropertiesWorldID()
-	if currentWorldID == world.ID {
+	currentWorldID, lookupErr := getServerPropertiesWorldIDWithErr()
+	needSwitch, err := shouldSwitchWorld(currentWorldID, world.ID, lookupErr)
+	if err != nil {
+		return "", err
+	}
+	if !needSwitch {
 		return "", nil
 	}
 	if beforeSwitch != nil {
@@ -590,6 +604,18 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 			}
 		}
 		return resolvedWorld, false, nil
+	}
+
+	if opts.isStartup {
+		// Wait for SSH and google-startup-scripts.service to finish initial boot before checking server.properties
+		// so a transient SSH failure does not trigger a spurious world switch / second startup script run.
+		bootCtx, bootCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		err := waitForBedrockServerReady(bootCtx, 3*time.Second, "")
+		bootCancel()
+		if err != nil {
+			componentLogger("gitops").Error("initial bedrock server boot wait failed", "world", resolvedWorld.ID, "err", err)
+			return resolvedWorld, false, err
+		}
 	}
 
 	acquiredSwitchOp := false

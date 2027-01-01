@@ -257,3 +257,31 @@ func TestTruncateForLog(t *testing.T) {
 		t.Errorf("maxLen=0 should return empty string, got %q", got)
 	}
 }
+
+func TestShouldSwitchWorld(t *testing.T) {
+	tests := []struct {
+		name      string
+		current   string
+		target    string
+		lookupErr error
+		want      bool
+		wantErr   bool
+	}{
+		{name: "SameWorld", current: "kiseki", target: "kiseki", want: false},
+		{name: "DifferentWorld", current: "lobby", target: "kiseki", want: true},
+		{name: "EmptyServerProperties", current: "", target: "kiseki", want: true},
+		{name: "LookupErrorPropagates", current: "", target: "kiseki", lookupErr: errors.New("ssh refused"), want: false, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := shouldSwitchWorld(tt.current, tt.target, tt.lookupErr)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
