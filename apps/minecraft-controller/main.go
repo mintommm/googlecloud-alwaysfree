@@ -23,6 +23,7 @@ var (
 	GCPProjectID         = os.Getenv("GCP_PROJECT_ID")
 	WebhookSecret        = os.Getenv("WEBHOOK_SECRET")
 	globalDiscordSession *discordgo.Session
+	globalPanelManager   *PanelManager
 )
 
 var (
@@ -80,6 +81,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	globalPanelManager = newPanelManager(NotificationChannel)
+
 	go updateSelfDDNS()
 	go startWebhookServer()
 
@@ -93,6 +96,14 @@ func main() {
 
 	dg.AddHandler(func(s *discordgo.Session, r *discordgo.Ready) {
 		componentLogger("discord").Info("bot logged in", "username", s.State.User.Username, "discriminator", s.State.User.Discriminator)
+		if NotificationChannel != "" {
+			globalPanelManager.SetChannelID(NotificationChannel)
+			go func() {
+				globalPanelManager.DiscoverExistingPanel(s)
+				refreshPanelStateFromLive(s)
+				globalPanelManager.SyncPanel(s, false)
+			}()
+		}
 		go manageStreamLifecycle(dg)
 		go startBackupTicker(dg)
 	})
@@ -109,7 +120,7 @@ func main() {
 		{Name: "start", Description: "マインクラフトサーバーを起動します"},
 		{Name: "stop", Description: "マインクラフトサーバーを停止します"},
 		{Name: "status", Description: "サーバーのステータスとオンライン人数を確認します"},
-		{Name: "panel", Description: "サーバー制御用のボタンパネルを表示します"},
+		{Name: "panel", Description: "サーバー制御パネルを最下部に表示します"},
 		{
 			Name:        "cmd",
 			Description: "サーバー内で直接コマンドを実行します",
@@ -122,7 +133,7 @@ func main() {
 				},
 			},
 		},
-		{Name: "backup", Description: "手動で即時バックアップを実行し GCS へ退避します"},
+		{Name: "backup", Description: "手動で即時バックアップを実行します"},
 	}
 
 	if _, err := dg.ApplicationCommandBulkOverwrite(dg.State.User.ID, GuildID, commands); err != nil {

@@ -85,23 +85,40 @@ func fetchGCEInstanceStatusAndIP(ctx context.Context, computeBaseURL, token, pro
 	return inst.Status, natIP, nil
 }
 
-func getMinecraftInstanceIP() (string, error) {
+func getMinecraftInstanceStatusAndIP() (string, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if token, err := getGCEMetadataAccessToken(ctx, "http://metadata.google.internal"); err == nil {
-		if _, ip, err := fetchGCEInstanceStatusAndIP(ctx, "https://compute.googleapis.com", token, GCPProjectID, Zone, InstanceName); err == nil && ip != "" {
-			return ip, nil
+		if status, ip, err := fetchGCEInstanceStatusAndIP(ctx, "https://compute.googleapis.com", token, GCPProjectID, Zone, InstanceName); err == nil {
+			return status, ip, nil
 		}
 	}
 
 	cmd := exec.CommandContext(ctx, "gcloud", "compute", "instances", "describe", InstanceName,
-		"--zone="+Zone, "--format=get(networkInterfaces[0].accessConfigs[0].natIP)")
+		"--zone="+Zone, "--format=value(status,networkInterfaces[0].accessConfigs[0].natIP)")
 	out, err := cmd.Output()
+	if err != nil {
+		return "", "", err
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) == 0 {
+		return "", "", fmt.Errorf("empty instance status response")
+	}
+	status := fields[0]
+	var ip string
+	if len(fields) > 1 {
+		ip = fields[1]
+	}
+	return status, ip, nil
+}
+
+func getMinecraftInstanceIP() (string, error) {
+	_, ip, err := getMinecraftInstanceStatusAndIP()
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return ip, nil
 }
 
 func manageStreamLifecycle(dg *discordgo.Session) {
@@ -151,6 +168,18 @@ func manageStreamLifecycle(dg *discordgo.Session) {
 				case <-time.After(5 * time.Second):
 				}
 			} else {
+				if globalPanelManager != nil && !globalPanelManager.IsBusy() && globalPanelManager.GetState().Phase == PhaseRunning {
+					globalPanelManager.UpdateState(func(st *PanelState) {
+						if isBusyPhase(st.Phase) || st.Phase != PhaseRunning {
+							return
+						}
+						st.Phase = PhaseStopped
+						st.OnlinePlayers = 0
+						st.ServerIP = ""
+						st.AutoStopAt = nil
+					})
+					globalPanelManager.SyncPanel(dg, false)
+				}
 				select {
 				case <-ctx.Done():
 					return
@@ -228,22 +257,45 @@ func triggerEmptyServerTimerLocked(dg *discordgo.Session) {
 	if CurrentPlayers == 0 && !isTimerActive {
 		isTimerActive = true
 		emptyStartTime = time.Now()
-		if dg != nil && NotificationChannel != "" {
-			_, _ = dg.ChannelMessageSend(NotificationChannel, "プレイヤー数が0人になりました。10分後に自動停止します。")
-		}
+		startTime := emptyStartTime
 
-		go func(startTime time.Time) {
+		go func() {
 			time.Sleep(10 * time.Minute)
 			PlayersMutex.Lock()
-			if isTimerActive && emptyStartTime.Equal(startTime) {
-				if dg != nil && NotificationChannel != "" {
-					_, _ = dg.ChannelMessageSend(NotificationChannel, "プレイヤー0人の状態が10分継続したため、自動シャットダウンを実行します。")
-				}
-				executeOfflineBackupSequence(dg)
-				isTimerActive = false
+			if !(isTimerActive && emptyStartTime.Equal(startTime)) {
+				PlayersMutex.Unlock()
+				return
 			}
+			isTimerActive = false
 			PlayersMutex.Unlock()
-		}(emptyStartTime)
+
+			if globalPanelManager != nil {
+				ok, busyOp := globalPanelManager.TryBeginOperation(PhaseStopping, "自動停止", "自動停止タイマー", "バックアップして停止しています...")
+				if !ok {
+					componentLogger("gce").Info("skipping auto-stop because another operation is in progress", "busy_op", busyOp)
+					return
+				}
+			}
+
+			if dg != nil && NotificationChannel != "" {
+				_, _ = dg.ChannelMessageSend(NotificationChannel, formatAutoStopStartMessage())
+			}
+			if globalPanelManager != nil {
+				globalPanelManager.SyncPanel(dg, false)
+			}
+
+			executeOfflineBackupSequence(dg)
+
+			if globalPanelManager != nil {
+				globalPanelManager.FinishOperation(func(st *PanelState) {
+					st.Phase = PhaseStopped
+					st.OnlinePlayers = 0
+					st.ServerIP = ""
+					st.AutoStopAt = nil
+				})
+				globalPanelManager.SyncPanel(dg, true)
+			}
+		}()
 	}
 }
 
@@ -257,8 +309,18 @@ func handleLogLineEvents(dg *discordgo.Session, line string) {
 		PlayersMutex.Lock()
 		CurrentPlayers++
 		isTimerActive = false
+		count := CurrentPlayers
 		PlayersMutex.Unlock()
-		_, _ = dg.ChannelMessageSend(NotificationChannel, fmt.Sprintf("📥 プレイヤー **%s** が参加しました。", player))
+		if dg != nil {
+			_, _ = dg.ChannelMessageSend(NotificationChannel, formatPlayerJoinMessage(player, count))
+		}
+		if globalPanelManager != nil {
+			globalPanelManager.UpdateState(func(st *PanelState) {
+				st.OnlinePlayers = count
+				st.AutoStopAt = nil
+			})
+			globalPanelManager.SyncPanel(dg, false)
+		}
 		return
 	}
 
@@ -270,8 +332,23 @@ func handleLogLineEvents(dg *discordgo.Session, line string) {
 			CurrentPlayers = 0
 		}
 		triggerEmptyServerTimerLocked(dg)
+		count := CurrentPlayers
+		var autoStopPtr *time.Time
+		if count == 0 && isTimerActive {
+			t := emptyStartTime.Add(10 * time.Minute)
+			autoStopPtr = &t
+		}
 		PlayersMutex.Unlock()
-		_, _ = dg.ChannelMessageSend(NotificationChannel, fmt.Sprintf("📤 プレイヤー **%s** が退出しました。", player))
+		if dg != nil {
+			_, _ = dg.ChannelMessageSend(NotificationChannel, formatPlayerLeaveMessage(player, count))
+		}
+		if globalPanelManager != nil {
+			globalPanelManager.UpdateState(func(st *PanelState) {
+				st.OnlinePlayers = count
+				st.AutoStopAt = autoStopPtr
+			})
+			globalPanelManager.SyncPanel(dg, false)
+		}
 		return
 	}
 }
@@ -348,6 +425,13 @@ func resolveBackupTargetWorldID() string {
 	return "kiseki"
 }
 
+func resolveWorldDisplayForID(worldID string) string {
+	if resolved, err := loadResolvedWorld(); err == nil && resolved != nil && resolved.ID == worldID {
+		return resolved.ShortLabel()
+	}
+	return worldID
+}
+
 func buildWorldBackupScript(projectID, worldID string) (string, error) {
 	trimmedWorld := strings.TrimSpace(worldID)
 	if !regexValidWorldID.MatchString(trimmedWorld) {
@@ -412,7 +496,7 @@ func executeOfflineBackupSequence(dg *discordgo.Session) {
 	defer stopCancel()
 	_ = exec.CommandContext(stopCtx, "gcloud", "compute", "instances", "stop", InstanceName, "--zone="+Zone, "--quiet").Run()
 	if dg != nil && NotificationChannel != "" {
-		_, _ = dg.ChannelMessageSend(NotificationChannel, fmt.Sprintf("マインクラフトサーバー（ワールド: `%s`）は正常に停止し、インスタンスは停止状態になりました。", worldID))
+		_, _ = dg.ChannelMessageSend(NotificationChannel, formatStopCompleteMessage(resolveWorldDisplayForID(worldID)))
 	}
 }
 
@@ -511,12 +595,24 @@ func syncOnlinePlayersDirect(dg *discordgo.Session) {
 			_, _ = fmt.Sscanf(matches[1], "%d", &count)
 			PlayersMutex.Lock()
 			CurrentPlayers = count
+			var autoStopPtr *time.Time
 			if count > 0 {
 				isTimerActive = false
 			} else {
 				triggerEmptyServerTimerLocked(dg)
+				if isTimerActive {
+					t := emptyStartTime.Add(10 * time.Minute)
+					autoStopPtr = &t
+				}
 			}
 			PlayersMutex.Unlock()
+			if globalPanelManager != nil {
+				globalPanelManager.UpdateState(func(st *PanelState) {
+					st.OnlinePlayers = count
+					st.AutoStopAt = autoStopPtr
+				})
+				globalPanelManager.SyncPanel(dg, false)
+			}
 			componentLogger("stream").Info("online player count synced", "players", count)
 			return
 		}

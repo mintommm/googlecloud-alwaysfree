@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
 	"gopkg.in/yaml.v3"
 )
 
@@ -68,6 +67,23 @@ func (w *ResolvedWorldConfig) DisplayLabel() string {
 		return w.ID
 	}
 	return fmt.Sprintf("%s (`%s`)", strings.Join(parts, " "), w.ID)
+}
+
+func (w *ResolvedWorldConfig) ShortLabel() string {
+	if w == nil {
+		return "kiseki"
+	}
+	var parts []string
+	if strings.TrimSpace(w.Emoji) != "" {
+		parts = append(parts, strings.TrimSpace(w.Emoji))
+	}
+	if strings.TrimSpace(w.Name) != "" {
+		parts = append(parts, strings.TrimSpace(w.Name))
+	}
+	if len(parts) == 0 {
+		return w.ID
+	}
+	return strings.Join(parts, " ")
 }
 
 func normalizeDifficulty(raw string) string {
@@ -411,10 +427,15 @@ sudo google_metadata_script_runner startup`, world.ID, world.Seed)
 	return script, nil
 }
 
-func switchWorldIfNeeded(world *ResolvedWorldConfig) (string, error) {
+func switchWorldIfNeeded(world *ResolvedWorldConfig, beforeSwitch func(prevWorldID string) error) (string, error) {
 	currentWorldID := getServerPropertiesWorldID()
 	if currentWorldID == world.ID {
 		return "", nil
+	}
+	if beforeSwitch != nil {
+		if err := beforeSwitch(currentWorldID); err != nil {
+			return currentWorldID, err
+		}
 	}
 	componentLogger("gitops").Info("switching active world", "from", currentWorldID, "to", world.ID)
 
@@ -533,7 +554,7 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 	if err != nil {
 		componentLogger("gitops").Error("world config validation failed", "err", err)
 		if !opts.suppressErrorNotify {
-			notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の事前検証に失敗したため、設定の反映をスキップしました。\n**エラー内容**: %v", err))
+			notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の事前検証に失敗したため、設定の反映をスキップしました。\n**詳細**: %v", err))
 		}
 		return nil, false, err
 	}
@@ -541,33 +562,107 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 	if !isGCEInstanceRunning() {
 		componentLogger("gitops").Info("skipping rule application because instance is stopped", "world", resolvedWorld.ID)
 		if !opts.isStartup {
-			notifyGitOpsInfo(fmt.Sprintf("サーバー停止中のため、`worlds.yaml` の変更（有効ワールド: %s）は次回起動時に反映されます。現在のワールドと異なる場合は起動後に切り替えが行われます。", resolvedWorld.DisplayLabel()))
+			notifyGitOpsInfo(formatSettingsDeferredMessage(resolvedWorld.ShortLabel()))
+			if globalPanelManager != nil && !globalPanelManager.IsBusy() {
+				globalPanelManager.UpdateState(func(st *PanelState) {
+					st.WorldLabel = resolvedWorld.DisplayLabel()
+					st.WorldLabelShort = resolvedWorld.ShortLabel()
+				})
+				globalPanelManager.SyncPanel(globalDiscordSession, false)
+			}
 		}
 		return resolvedWorld, false, nil
 	}
 
-	previousWorldID, err := switchWorldIfNeeded(resolvedWorld)
+	acquiredSwitchOp := false
+	switchFailedClosed := false
+	var switchResultErr error
+	defer func() {
+		if !acquiredSwitchOp || globalPanelManager == nil {
+			return
+		}
+		if switchFailedClosed {
+			globalPanelManager.FinishOperation(func(st *PanelState) {
+				st.Phase = PhaseStopped
+				st.WorldLabel = resolvedWorld.DisplayLabel()
+				st.WorldLabelShort = resolvedWorld.ShortLabel()
+				st.OnlinePlayers = 0
+				st.ServerIP = ""
+				st.AutoStopAt = nil
+			})
+			globalPanelManager.SyncPanel(globalDiscordSession, true)
+			return
+		}
+		if switchResultErr == nil {
+			globalPanelManager.FinishOperation(func(st *PanelState) {
+				st.Phase = PhaseRunning
+				st.WorldLabel = resolvedWorld.DisplayLabel()
+				st.WorldLabelShort = resolvedWorld.ShortLabel()
+			})
+			globalPanelManager.SyncPanel(globalDiscordSession, true)
+			return
+		}
+		globalPanelManager.EndOperation()
+		refreshPanelStateFromLive(globalDiscordSession)
+		globalPanelManager.SyncPanel(globalDiscordSession, true)
+	}()
+
+	var beforeSwitch func(prevWorldID string) error
+	if !opts.isStartup && globalPanelManager != nil {
+		beforeSwitch = func(prevWorldID string) error {
+			detail := fmt.Sprintf("`%s` → %s へ切り替えています...", prevWorldID, resolvedWorld.ShortLabel())
+			ok, busyOp := globalPanelManager.TryBeginOperation(PhaseSwitching, "ワールド切替", "設定リポジトリ更新", detail)
+			if !ok {
+				return fmt.Errorf("現在「%s」を実行中のためワールド切替をスキップしました", busyOp)
+			}
+			acquiredSwitchOp = true
+			globalPanelManager.SyncPanel(globalDiscordSession, false)
+			return nil
+		}
+	}
+
+	previousWorldID, err := switchWorldIfNeeded(resolvedWorld, beforeSwitch)
 	if err != nil {
+		switchResultErr = err
 		componentLogger("gitops").Error("world switch failed", "world", resolvedWorld.ID, "err", err)
 		if !opts.suppressErrorNotify {
-			notifyGitOpsError(fmt.Sprintf("ワールド %s への切り替えに失敗しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+			notifyGitOpsError(fmt.Sprintf("ワールド %s への切り替えに失敗しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
 		}
 		return resolvedWorld, false, err
 	}
 	switched := previousWorldID != ""
 	if switched {
-		notifyGitOpsInfo(fmt.Sprintf("ワールドを `%s` から %s へ切り替えます（旧ワールドのバックアップ済み）。", previousWorldID, resolvedWorld.DisplayLabel()))
+		notifyGitOpsInfo(formatWorldSwitchStartMessage(previousWorldID, resolvedWorld.DisplayLabel()))
 	}
 
 	// Bedrock drops console commands sent before "Server started.", and itzg resets difficulty to "easy" in server.properties on every container recreation.
 	readyCtx, readyCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer readyCancel()
 	if err := waitForBedrockServerReady(readyCtx, 3*time.Second, resolvedWorld.ID); err != nil {
+		switchResultErr = err
 		componentLogger("gitops").Error("bedrock server readiness wait failed", "world", resolvedWorld.ID, "err", err)
+		if switched && opts.failClosedOnSwitch && !opts.isStartup {
+			switchFailedClosed = true
+			executeFailClosedShutdown(false)
+			if !opts.suppressErrorNotify {
+				notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生したため、安全のためサーバーを自動停止しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
+			}
+			return resolvedWorld, switched, err
+		}
 		if !opts.suppressErrorNotify {
-			notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+			notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
 		}
 		return resolvedWorld, switched, err
+	}
+
+	onRetry := opts.onRetry
+	if onRetry == nil && acquiredSwitchOp && globalPanelManager != nil {
+		onRetry = func(attempt, maxAttempts int, _ error) {
+			globalPanelManager.UpdateState(func(st *PanelState) {
+				st.StatusDetail = fmt.Sprintf("ワールド設定を再適用中 (%d/%d)...", attempt, maxAttempts)
+			})
+			globalPanelManager.SyncPanel(globalDiscordSession, false)
+		}
 	}
 
 	applyCtx, applyCancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -580,9 +675,10 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 		func(script string) (string, error) {
 			return executeRemoteCommandWithTimeout(script, 60*time.Second)
 		},
-		opts.onRetry,
+		onRetry,
 	)
 	if err != nil {
+		switchResultErr = err
 		componentLogger("gitops").Error("world rule application failed after retries",
 			"world", resolvedWorld.ID,
 			"switched", switched,
@@ -594,16 +690,17 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 			return resolvedWorld, switched, err
 		}
 		if switched && opts.failClosedOnSwitch {
+			switchFailedClosed = true
 			executeFailClosedShutdown(false)
 			if !opts.suppressErrorNotify {
-				notifyGitOpsError(fmt.Sprintf("ワールド %s の設定適用が3回連続で失敗したため、安全のためサーバーを自動停止しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+				notifyGitOpsError(fmt.Sprintf("ワールド %s の設定適用が3回連続で失敗したため、安全のためサーバーを自動停止しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
 			}
 			return resolvedWorld, switched, err
 		}
 		// In-place Hot Reload failure: warn players in-game and alert Discord without disconnecting active sessions.
 		_, _ = executeRemoteCommandWithTimeout(`sudo docker exec minecraft-bedrock send-command "say [WARNING] Failed to apply world rules. Please check Discord."`, 15*time.Second)
 		if !opts.suppressErrorNotify {
-			notifyGitOpsError(fmt.Sprintf("稼働中ワールド %s への設定適用が3回連続で失敗しました（プレイ中のため停止は行っていません）。ゲーム内に警告を送信しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+			notifyGitOpsError(fmt.Sprintf("稼働中ワールド %s への設定適用が3回連続で失敗しました（プレイ中のため停止は行っていません）。ゲーム内に警告を送信しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
 		}
 		return resolvedWorld, switched, err
 	}
@@ -634,6 +731,9 @@ func runStartupSequence(ctx context.Context, steps startupSteps) (*ResolvedWorld
 
 	ip, err := steps.getIP()
 	if err != nil {
+		if steps.failClosedShutdown != nil {
+			steps.failClosedShutdown()
+		}
 		return nil, "", false, fmt.Errorf("instance IP lookup failed: %w", err)
 	}
 
@@ -655,19 +755,13 @@ func runStartupSequence(ctx context.Context, steps startupSteps) (*ResolvedWorld
 
 func notifyGitOpsError(reason string) {
 	if globalDiscordSession != nil && NotificationChannel != "" {
-		embed := &discordgo.MessageEmbed{
-			Title:       "⚠️ GitOps 設定検証・適用エラー",
-			Description: reason,
-			Color:       0xE74C3C,
-			Timestamp:   time.Now().Format(time.RFC3339),
-		}
-		_, _ = globalDiscordSession.ChannelMessageSendEmbed(NotificationChannel, embed)
+		_, _ = globalDiscordSession.ChannelMessageSendEmbed(NotificationChannel, buildErrorEmbed("⚠️ ワールド設定のエラー", reason))
 	}
 }
 
 func notifyGitOpsInfo(message string) {
 	if globalDiscordSession != nil && NotificationChannel != "" {
-		_, _ = globalDiscordSession.ChannelMessageSend(NotificationChannel, "🔄 "+message)
+		_, _ = globalDiscordSession.ChannelMessageSend(NotificationChannel, message)
 	}
 }
 
@@ -675,14 +769,8 @@ func notifyGitOpsSuccess(world *ResolvedWorldConfig) {
 	if globalDiscordSession != nil && NotificationChannel != "" {
 		worldLabel := "kiseki"
 		if world != nil {
-			worldLabel = world.DisplayLabel()
+			worldLabel = world.ShortLabel()
 		}
-		embed := &discordgo.MessageEmbed{
-			Title:       "✅ GitOps 設定適用完了",
-			Description: fmt.Sprintf("ワールド %s のゲーム内設定を稼働中サーバーへ適用しました。", worldLabel),
-			Color:       0x2ECC71,
-			Timestamp:   time.Now().Format(time.RFC3339),
-		}
-		_, _ = globalDiscordSession.ChannelMessageSendEmbed(NotificationChannel, embed)
+		_, _ = globalDiscordSession.ChannelMessageSend(NotificationChannel, formatSettingsAppliedMessage(worldLabel))
 	}
 }

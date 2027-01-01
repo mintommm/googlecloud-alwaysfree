@@ -57,6 +57,54 @@ func sanitizeMinecraftCommand(cmd string) string {
 	return cmd
 }
 
+func targetChannelID(fallback string) string {
+	if NotificationChannel != "" {
+		return NotificationChannel
+	}
+	return fallback
+}
+
+func callerDisplayLabel(i *discordgo.InteractionCreate) string {
+	if i.Member != nil {
+		if strings.TrimSpace(i.Member.Nick) != "" {
+			return strings.TrimSpace(i.Member.Nick)
+		}
+		if i.Member.User != nil && strings.TrimSpace(i.Member.User.Username) != "" {
+			return strings.TrimSpace(i.Member.User.Username)
+		}
+	}
+	if i.User != nil && strings.TrimSpace(i.User.Username) != "" {
+		return strings.TrimSpace(i.User.Username)
+	}
+	return "ユーザー"
+}
+
+func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
+	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Content: content,
+			Flags:   discordgo.MessageFlagsEphemeral,
+		},
+	})
+}
+
+func respondDeferredEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Flags: discordgo.MessageFlagsEphemeral,
+		},
+	})
+}
+
+func followupEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
+	_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+		Content: content,
+		Flags:   discordgo.MessageFlagsEphemeral,
+	})
+}
+
 func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	if i.Type != discordgo.InteractionApplicationCommand && i.Type != discordgo.InteractionMessageComponent {
 		return
@@ -69,6 +117,8 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	} else if i.User != nil {
 		callerMention = fmt.Sprintf("<@%s>", i.User.ID)
 	}
+	callerLabel := callerDisplayLabel(i)
+	notifyCh := targetChannelID(i.ChannelID)
 
 	if i.Type == discordgo.InteractionApplicationCommand {
 		actionName = i.ApplicationCommandData().Name
@@ -76,42 +126,36 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		actionName = i.MessageComponentData().CustomID
 	}
 
+	if globalPanelManager == nil {
+		globalPanelManager = newPanelManager(notifyCh)
+	} else if NotificationChannel == "" {
+		globalPanelManager.SetChannelID(i.ChannelID)
+	}
+
 	switch actionName {
 	case "panel":
-		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: "🎛️ **マインクラフトサーバー 遠隔制御パネル**\n以下のボタンからインスタンスおよびプロセスの状態を操作できます。",
-				Components: []discordgo.MessageComponent{
-					discordgo.ActionsRow{
-						Components: []discordgo.MessageComponent{
-							discordgo.Button{
-								Label:    "サーバー起動",
-								Style:    discordgo.SuccessButton,
-								CustomID: "start",
-							},
-							discordgo.Button{
-								Label:    "サーバー停止",
-								Style:    discordgo.DangerButton,
-								CustomID: "stop",
-							},
-							discordgo.Button{
-								Label:    "ステータス確認",
-								Style:    discordgo.PrimaryButton,
-								CustomID: "status",
-							},
-						},
-					},
-				},
-			},
-		})
+		respondEphemeral(s, i, "🎛️ パネルを最下部に表示しました。")
+		go func() {
+			if !globalPanelManager.IsBusy() {
+				refreshPanelStateFromLive(s)
+			}
+			globalPanelManager.SyncPanel(s, true)
+		}()
 
 	case "start":
-		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{Content: "🚀 サーバー起動要求を送信しました。ワールド準備・ルール検証後に DNS を更新します..."},
-		})
+		ok, _, busyOp := globalPanelManager.TryBeginOperationFrom(PhaseStopped, PhaseStarting, "サーバー起動", callerLabel, "起動しています...")
+		if !ok {
+			if busyOp != "" {
+				respondEphemeral(s, i, fmt.Sprintf("⏳ 現在「%s」を実行中です。完了までお待ちください。", busyOp))
+			} else {
+				respondEphemeral(s, i, "🟢 サーバーはすでに稼働中です（最新状態を確認するには 🔄 更新 を押してください）。")
+			}
+			return
+		}
+		respondEphemeral(s, i, "🚀 サーバーを起動しています...")
 		go func() {
+			globalPanelManager.SyncPanel(s, false)
+
 			startCtx, startCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer startCancel()
 
@@ -126,6 +170,12 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 						suppressErrorNotify:   true,
 						failClosedOnSwitch:    true,
 						isStartup:             true,
+						onRetry: func(attempt, maxAttempts int, _ error) {
+							globalPanelManager.UpdateState(func(st *PanelState) {
+								st.StatusDetail = fmt.Sprintf("ワールド設定を再適用中 (%d/%d)...", attempt, maxAttempts)
+							})
+							globalPanelManager.SyncPanel(s, false)
+						},
 					})
 					return w, applyErr
 				},
@@ -138,58 +188,78 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 				},
 			})
 
+			worldLabel, worldShort := resolveWorldLabels(resolvedWorld)
 			if err != nil {
-				_, _ = s.ChannelMessageSendEmbed(i.ChannelID, &discordgo.MessageEmbed{
-					Title:       "❌ サーバー起動を中止しました",
-					Description: fmt.Sprintf("ワールドルールの検証・適用を3回試行しましたが失敗したため、安全のためサーバーを自動停止しました（DNS は更新していません）。\n**詳細**: %v", err),
-					Color:       0xE74C3C,
-					Timestamp:   time.Now().Format(time.RFC3339),
+				globalPanelManager.FinishOperation(func(st *PanelState) {
+					st.Phase = PhaseStopped
+					st.WorldLabel = worldLabel
+					st.WorldLabelShort = worldShort
+					st.OnlinePlayers = 0
+					st.ServerIP = ""
+					st.AutoStopAt = nil
 				})
+				_, _ = s.ChannelMessageSendEmbed(notifyCh, buildStartupFailedEmbed(err))
+				globalPanelManager.SyncPanel(s, true)
 				return
 			}
 
-			worldLabel := "kiseki"
-			if resolvedWorld != nil {
-				worldLabel = resolvedWorld.DisplayLabel()
-			}
-			statusNote := "DNS 反映完了 ✅"
-			if !propagated {
-				statusNote = "DNS 伝播中 (最大1分ほどかかる場合があります) ⏳"
-			}
-
-			msg := fmt.Sprintf("%s 🟢 **マインクラフトサーバーの起動が完了しました！**\nワールド: %s (ルール検証完了 ✅)\nサーバーアドレス: `minecraft.krmtn.org`\nIPアドレス: `%s` (%s)",
-				callerMention, worldLabel, ip, statusNote)
-			_, _ = s.ChannelMessageSend(i.ChannelID, msg)
+			globalPanelManager.FinishOperation(func(st *PanelState) {
+				st.Phase = PhaseRunning
+				st.WorldLabel = worldLabel
+				st.WorldLabelShort = worldShort
+				st.OnlinePlayers = 0
+				st.ServerIP = ip
+				st.AutoStopAt = nil
+			})
+			_, _ = s.ChannelMessageSend(notifyCh, formatStartupCompleteMessage(callerMention, worldShort, propagated))
+			globalPanelManager.SyncPanel(s, true)
 			go manageStreamLifecycle(s)
 		}()
 
 	case "stop":
-		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{Content: "🛑 サーバーのシャットダウン処理を実行します..."},
-		})
+		ok, _, busyOp := globalPanelManager.TryBeginOperationFrom(PhaseRunning, PhaseStopping, "サーバー停止", callerLabel, "バックアップして停止しています...")
+		if !ok {
+			if busyOp != "" {
+				respondEphemeral(s, i, fmt.Sprintf("⏳ 現在「%s」を実行中です。完了までお待ちください。", busyOp))
+			} else {
+				respondEphemeral(s, i, "🔴 サーバーはすでに停止中です（最新状態を確認するには 🔄 更新 を押してください）。")
+			}
+			return
+		}
+		respondEphemeral(s, i, "🛑 バックアップを取ってサーバーを停止しています...")
 		go func() {
+			globalPanelManager.SyncPanel(s, false)
 			executeOfflineBackupSequence(s)
+			globalPanelManager.FinishOperation(func(st *PanelState) {
+				st.Phase = PhaseStopped
+				st.OnlinePlayers = 0
+				st.ServerIP = ""
+				st.AutoStopAt = nil
+			})
+			globalPanelManager.SyncPanel(s, true)
 		}()
 
-	case "status":
-		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{Content: "現在のサーバー状態を確認中..."},
-		})
+	case "status", "refresh":
+		respondDeferredEphemeral(s, i)
 		go func() {
-			worldLabel := "kiseki"
-			if resolved, err := loadResolvedWorld(); err == nil {
-				worldLabel = resolved.DisplayLabel()
+			if !globalPanelManager.IsBusy() {
+				refreshPanelStateFromLive(s)
 			}
-			if !isGCEInstanceRunning() {
-				_, _ = s.ChannelMessageSend(i.ChannelID, fmt.Sprintf("🔴 GCEインスタンス状態: **TERMINATED** (停止中)\n🗺️ 設定ワールド: %s", worldLabel))
-				return
+			globalPanelManager.SyncPanel(s, false)
+
+			st := globalPanelManager.GetState()
+			switch st.Phase {
+			case PhaseRunning:
+				followupEphemeral(s, i, fmt.Sprintf("🟢 稼働中（%s / 現在 %d人）", st.WorldLabelShort, st.OnlinePlayers))
+			case PhaseStarting:
+				followupEphemeral(s, i, "🟡 サーバー起動中です。")
+			case PhaseStopping:
+				followupEphemeral(s, i, "🟡 サーバー停止中です。")
+			case PhaseSwitching:
+				followupEphemeral(s, i, "🟡 ワールド切替中です。")
+			default:
+				followupEphemeral(s, i, fmt.Sprintf("🔴 停止中（%s）", st.WorldLabelShort))
 			}
-			PlayersMutex.Lock()
-			count := CurrentPlayers
-			PlayersMutex.Unlock()
-			_, _ = s.ChannelMessageSend(i.ChannelID, fmt.Sprintf("🟢 GCEインスタンス状態: **RUNNING** (稼働中)\n🗺️ 有効ワールド: %s\n👥 オンラインプレイヤー数: **%d人**", worldLabel, count))
 		}()
 
 	case "cmd":
@@ -203,13 +273,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 
 		cleanCmd := sanitizeMinecraftCommand(rawCmd)
 		if cleanCmd == "" {
-			_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-				Type: discordgo.InteractionResponseChannelMessageWithSource,
-				Data: &discordgo.InteractionResponseData{
-					Content: "❌ コマンドが空です。",
-					Flags:   discordgo.MessageFlagsEphemeral,
-				},
-			})
+			respondEphemeral(s, i, "❌ コマンドが空です。")
 			return
 		}
 
@@ -226,7 +290,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 						{
 							Title:       "💻 コマンド送信失敗",
 							Description: fmt.Sprintf("実行者: %s\nコマンド: `%s`\nエラー: %v", callerMention, cleanCmd, err),
-							Color:       0xe74c3c,
+							Color:       ColorError,
 						},
 					},
 				})
@@ -238,28 +302,31 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 					{
 						Title:       "💻 コマンド送信完了",
 						Description: fmt.Sprintf("実行者: %s\nコマンド: `%s`", callerMention, cleanCmd),
-						Color:       0x3498db,
+						Color:       ColorInfo,
 					},
 				},
 			})
 		}()
 
 	case "backup":
-		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{Content: "💾 バックアップを開始します..."},
-		})
+		if globalPanelManager.IsBusy() {
+			respondEphemeral(s, i, "⏳ 別の処理を実行中です。完了までお待ちください。")
+			return
+		}
+		respondDeferredEphemeral(s, i)
 		go func() {
 			if !isGCEInstanceRunning() {
-				_, _ = s.ChannelMessageSend(i.ChannelID, "❌ サーバーが停止しているためバックアップを実行できません。")
+				followupEphemeral(s, i, "❌ サーバーが停止しているためバックアップを実行できません。")
 				return
 			}
 			worldID, err := executeOnlineBackupFlow()
 			if err != nil {
-				_, _ = s.ChannelMessageSend(i.ChannelID, fmt.Sprintf("❌ バックアップ失敗: %v", err))
+				followupEphemeral(s, i, fmt.Sprintf("❌ バックアップに失敗しました: %v", err))
 				return
 			}
-			_, _ = s.ChannelMessageSend(i.ChannelID, fmt.Sprintf("✅ **手動バックアップ完了**\n最新ワールドデータ (`world-data-%s.tar.gz`) を GCS (`gs://%s-minecraft-backup`) へ保存しました。", worldID, GCPProjectID))
+			worldLabel := resolveWorldDisplayForID(worldID)
+			_, _ = s.ChannelMessageSend(notifyCh, formatBackupCompleteMessage(worldLabel))
+			followupEphemeral(s, i, "✅ バックアップが完了しました。")
 		}()
 	}
 }
