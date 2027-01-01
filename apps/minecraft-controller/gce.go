@@ -149,8 +149,16 @@ func manageStreamLifecycle(dg *discordgo.Session) {
 				}
 
 				syncOnlinePlayersDirect(dg)
+				metricsCtx, metricsCancel := context.WithCancel(ctx)
+				metricsDone := make(chan struct{})
+				go func() {
+					defer close(metricsDone)
+					runMetricsStreamLoop(metricsCtx)
+				}()
 				componentLogger("stream").Info("starting container log stream")
 				err = startLogStreamProcess(ctx, dg)
+				metricsCancel()
+				<-metricsDone
 				if err != nil {
 					componentLogger("stream").Warn("container log stream disconnected; retrying in 5s", "err", err)
 				}
@@ -475,6 +483,7 @@ func executeOfflineBackupSequence(dg *discordgo.Session) {
 	backupLogger := componentLogger("backup")
 	gceLogger := componentLogger("gce")
 
+	collectMetricsSnapshot("shutdown")
 	_, _ = executeRemoteCommandWithTimeout("sudo docker stop -t 10 minecraft-bedrock", 60*time.Second)
 	// Remove the container on shutdown so Docker's --restart=always does not briefly start the old container on next boot before minecraft-startup.sh runs.
 	_, _ = executeRemoteCommandWithTimeout("sudo docker rm -f minecraft-bedrock || true", 30*time.Second)

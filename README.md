@@ -67,6 +67,7 @@ graph TD
   - チャットボット上の`/logs`検索コマンドは廃止し、調査はエージェントや運用者がCloud Logging（`gcloud logging read` / Logs Explorer）または稼働中サーバーへ直接アクセスして行う責務分離を採用。
   - **Bot構造化ログ（`always_free`）**: `e2-micro`（1GB RAM）のメモリ保護のためOps Agentは導入せず、Go標準`log/slog`（英語メッセージ＋`component`等の構造化属性）のカスタム`teeSlogHandler`で`stdout`（`journald`）とCloud Logging API（`cloud.google.com/go/logging`, `logID="minecraft-controller"`, `jsonPayload` + `Severity`）へ非同期バッチ送信する（初期化/APIエラー時は`stdout`のみで動作継続するフェイルオープン設計）。
   - **Minecraftサーバーログ（`minecraft01`）**: COSメタデータ`google-logging-enabled = "true"`により組み込み`fluent-bit`がDockerの`json-file`ログを`cos_containers`へ自動転送する（既存の`docker logs`依存処理を維持するためドライバは`json-file`のまま維持）。Cloud Logging無料枠（50 GiB/月・30日保持）内で運用し、課金防止のため`google-monitoring-enabled`は有効化しない。
+  - **リソース定期計測ログ（無料枠）**: `google-monitoring-enabled`を有効化せずにホスト／コンテナの実負荷を追うため、`minecraft01`稼働中は常設SSHストリーム1本で1分ごとにメモリ（キャッシュ除外）・cgroup基準のコンテナCPU／メモリ／PIDs／OOM／再起動回数・`/mnt/stateful_partition`ディスク残量・ロードアベレージ・全体／プロセス別ディスク書込増分を`logID="minecraft-controller"`（`component="metrics"`）へ構造化出力する。ワールド容量（`du`）は起動時・5分ごと・停止直前に取得し、停止直前スナップショットもフェイルオープンで記録する。
 - **Deferred Ack応答コマンド送信 (`/cmd <command>`)**:
   - Bedrockサーバーのstdoutは他プレイヤーのチャットログと混線しパースが不安定なため、実行結果のパースを行わず送信完了のAckをEmbedで応答する。Discordの3秒応答タイムアウトを防ぐため、先に`InteractionResponseDeferredChannelMessageWithSource`で応答を受け付けた上でSSH実行し、`FollowupMessageCreate`で結果を返す。
 - **10分無人自動シャットダウン ＆ 起動時オンライン人数同期**:
@@ -137,7 +138,7 @@ graph TD
 # 全モジュールのテストを一括実行
 make test
 
-# モジュール別: Minecraft Controller (Go Bot: 20件)
+# モジュール別: Minecraft Controller (Go Bot: 24件)
 make test-minecraft-controller
 
 # モジュール別: マネーフォワードME to BigQuery (Python & Shell)
