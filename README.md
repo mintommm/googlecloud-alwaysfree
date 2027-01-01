@@ -45,7 +45,7 @@ graph TD
 - **静的IPを使わない理由**: Always Freeでは停止中のインスタンスに紐づく未使用静的IPに課金が発生するため、エフェメラル動的外部IPを採用。
 - **自己修復DDNS**: 起動時にGCEメタデータサーバー（`Metadata-Flavor: Google`）から外部IPを取得し、Cloudflare APIで`alwaysfree.krmtn.org`（`Proxied: true`）を自動更新。
 - **DNS反映確認付き起動通知**:
-  `minecraft01`起動時に`minecraft.krmtn.org`（`Proxied: false`, `TTL: 60秒`）を更新後、公開DNS（`1.1.1.1`）で名前解決の伝播を確認してから起動操作者へ`@メンション`通知を送信し、DNSキャッシュ遅延による接続失敗を防ぐ。
+  `minecraft01`起動時はワールド切替・ルール適用・実反映検証がすべて完了してから`minecraft.krmtn.org`（`Proxied: false`, `TTL: 60秒`）を更新し、公開DNS（`1.1.1.1`）で名前解決の伝播を確認したうえで起動操作者へ`@メンション`通知を送信する（未設定ワールドへのフライング入場とDNSキャッシュ遅延による接続失敗を防止）。
 
 ---
 
@@ -54,30 +54,36 @@ graph TD
 - **実装言語**: Go 1.26。
 - **GCE REST API直接呼び出しによる省CPUポーリング**:
   - `e2-micro`上で`gcloud compute instances describe`（Pythonプロセス）を高頻度で起動するとCPU負荷が高騰するため、GCEメタデータサーバーからOAuth2トークンを取得してCompute Engine v1 REST APIを直接呼び出し、インスタンス稼働状態（`status`）と外部IP（`natIP`）を照会する。
-  - `minecraft01`が停止中（`TERMINATED`）の間はポーリング間隔を30秒に緩和し、稼働中のストリーム再接続時は5秒間隔で試行する。
+  - `minecraft01`が停止中（`TERMINATED`）の間はポーリング間隔を30秒に緩和し、稼働中のストリーム再接続時は5秒間隔で試行する。また、外部要因でインスタンスが停止していた場合はSticky Panelを自動的に停止中表示へ自己修復する。
 - **Discord Gateway WebSocket死活監視（Watchdog）**:
   - 長期稼働中にDiscord GatewayのWebSocket接続が切断されたままプロセスが残存する事象を防ぐため、1分周期で`startDiscordWatchdog`が接続状態とAPI応答（`dg.User("@me")`）を確認する。
   - 切断検知時は再接続を試行し、3回連続で失敗した場合はプロセスを終了して`systemd`（`Restart=always`）による自動再起動へ委譲する。また、シャットダウン時のスラッシュコマンド削除（`ApplicationCommandDelete`）は行わず、登録済みコマンド定義を維持する。
-- **操作パネルの呼び出し設計**:
-  チャンネルへの常時連投による画面埋め尽くしを防ぐため、`/panel`スラッシュコマンドによる明示的呼び出し時のみ操作パネル（ボタン）を表示。
-- **透過的ログ閲覧 (`/logs [lines] [query]`)**:
-  - GCEへのSSHを行わずCloud Logging APIを直接照会（フィルタ: `resource.type="gce_instance" AND resource.labels.instance_id="minecraft01"`）。月50GBの無料枠内で運用し、インスタンス停止後も過去ログを閲覧可能。
-  - `extractCleanLogMessage`型スイッチ: GCE Syslog（文字列 `textPayload`）とDocker/Fluentd（JSON `jsonPayload`の`message` / `log`キー）の両形式に対応し、ログ本文を型安全に抽出。タイムスタンプは`[YYYY-MM-DD HH:MM:SS]`（JST）で整形し、青色Embedで返信。
-- **Ack応答コマンド送信 (`/cmd <command>`)**:
-  - Bedrockサーバーのstdoutは他プレイヤーのチャットログと混線しパースが不安定なため、実行結果のパースを行わず送信完了のAckを応答する。
+- **Sticky Panel (`Minecraft Server`) ＆ Discordプレゼンス連動**:
+  - チャンネルに最新1枚のパネルを自動維持。Bot起動時に通知チャンネルの直近30件から既存パネルを自動検出し、起動完了・停止完了・ワールド切替完了・エラー停止時および`/panel`実行時は旧パネルを削除して最下部に再掲、プレイヤー参加/退出・自動停止カウント開始・`🔄 更新` / `/status`押下時はインプレース編集でノイズを抑える。
+  - パネル上の4ボタン（`▶ 起動` / `⏹ 停止` / `💾 バックアップ` / `🔄 更新`）はサーバー状態に連動して有効/無効が切り替わり、排他操作ロック（`TryBeginOperation` / `TryBeginOperationFrom`）で多重実行を物理的に防止。操作受付・`/status`確認等はEphemeral応答を活用する。
+  - 通常通知から内部インフラ用語（GCE / TERMINATED / GCS / `.tar.gz` / GitOps）や起動本文中の生IPアドレスを排除し、緊急用の生IPは**稼働中のみ**パネルフッターに小さく表示（`minecraft.krmtn.org:19132 | IP: <ip>`）。
+  - Discordカスタムステータス（プレゼンス）も稼働状態・ワールド名・参加人数と自動連動させる。
+- **Cloud Logging無料枠永続化 ＆ `log/slog`統一（`/logs`廃止）**:
+  - チャットボット上の`/logs`検索コマンドは廃止し、調査はエージェントや運用者がCloud Logging（`gcloud logging read` / Logs Explorer）または稼働中サーバーへ直接アクセスして行う責務分離を採用。
+  - **Bot構造化ログ（`always_free`）**: `e2-micro`（1GB RAM）のメモリ保護のためOps Agentは導入せず、Go標準`log/slog`（英語メッセージ＋`component`等の構造化属性）のカスタム`teeSlogHandler`で`stdout`（`journald`）とCloud Logging API（`cloud.google.com/go/logging`, `logID="minecraft-controller"`, `jsonPayload` + `Severity`）へ非同期バッチ送信する（初期化/APIエラー時は`stdout`のみで動作継続するフェイルオープン設計）。
+  - **Minecraftサーバーログ（`minecraft01`）**: COSメタデータ`google-logging-enabled = "true"`により組み込み`fluent-bit`がDockerの`json-file`ログを`cos_containers`へ自動転送する（既存の`docker logs`依存処理を維持するためドライバは`json-file`のまま維持）。Cloud Logging無料枠（50 GiB/月・30日保持）内で運用し、課金防止のため`google-monitoring-enabled`は有効化しない。
+- **Deferred Ack応答コマンド送信 (`/cmd <command>`)**:
+  - Bedrockサーバーのstdoutは他プレイヤーのチャットログと混線しパースが不安定なため、実行結果のパースを行わず送信完了のAckをEmbedで応答する。Discordの3秒応答タイムアウトを防ぐため、先に`InteractionResponseDeferredChannelMessageWithSource`で応答を受け付けた上でSSH実行し、`FollowupMessageCreate`で結果を返す。
 - **10分無人自動シャットダウン ＆ 起動時オンライン人数同期**:
-  - ログストリーム監視により、プレイヤー退出で0人になった時点から10分で自動停止タイマー（`triggerEmptyServerTimerLocked`）を起動する。
+  - ログストリーム監視により、プレイヤー退出で0人になった時点から10分で自動停止タイマー（`triggerEmptyServerTimerLocked`）を起動し、退出通知とパネル上の予定時刻表示（`HH:MM JST 自動停止予定`）へ統合して案内する。
   - Bot起動時およびストリーム接続確立時に`syncOnlinePlayersDirect`（`send-command "list"`）を実行して実オンライン人数を照合する。プレイヤーが存在する場合はタイマーを解除して再デプロイ時の誤停止を防ぎ、0人であった場合はその時点から10分自動停止タイマーを起動して無人稼働の放置を防ぐ。
 - **ストリーミングバックアップ基盤 ＆ GCSバージョニング**:
   - 1時間ごとのサイレント定期実行＋手動`/backup`＋停止時実行＋ワールド切替時退避。
   - Minecraftの`/data/server.properties`（`level-name`）から現在稼働中のワールドIDを取得し、`google/cloud-sdk:alpine`コンテナ標準搭載の`gzip`（`tar -czf -`）による標準出力パイプラインで`gs://${project_id}-minecraft-backup/world-data-<world_id>.tar.gz`へワールド別に直接ストリーミング保存する。
   - GCSバケットのバージョニングを最新5世代（`num_newer_versions = 5, with_state = "ARCHIVED"`）に制限し、容量超過課金を防止。
-- **GitOps Webhook Hot Reload ＆ マルチワールド切替エンジン**:
+- **GitOps Webhook Hot Reload ＆ フェイルクローズ型ルール検証**:
   - Cloudflare Proxy（`https://alwaysfree.krmtn.org/webhook`）経由でポート`80/webhook`（環境変数`WEBHOOK_PORT`で変更可）にてHTTP POSTを受信。`X-Hub-Signature-256`によるHMAC-SHA256署名検証（`http.MaxBytesReader` 1MB制限）。
   - GCE上の`/opt/minecraft-controller/config-repo`で`git pull origin main`を実行し、`worlds.yaml`をパース。
   - `active_world`（必須）が`worlds[].id`に存在しない、`defaults.settings`に未定義のキーがある等の不整合は、Discordへエラー通知を送信して反映を中断する。
   - `worlds.yaml`の`active_world`と`minecraft01`上の`/data/server.properties`（`level-name`）を照合し、異なる場合はBedrock Dedicated Serverの通常手順に従ってワールドを切り替える: コンテナ停止 ➔ 旧ワールドのGCS退避（失敗時は中断） ➔ `server.properties`の`level-name` / `level-seed`を書き換え ➔ コンテナ削除 ➔ `google_metadata_script_runner startup`で`minecraft-startup.sh`を再実行（必要ならGCSリストア）。
-  - サーバー起動時（`/start`）およびワールド切り替え後は、`google-startup-scripts.service`の完了とBedrockサーバーの`"Server started."`ログ出力を待機した上で、単一SSHセッション内のバッチ送信（`sleep 0.3`間隔）によりアクティブワールドのルール（`difficulty`, `gamerule`）を反映する。
+  - **実反映検証＋リトライ＋フェイルクローズ**: サーバー起動時（`/start`）およびワールド切り替え後は、`google-startup-scripts.service`の完了とBedrockサーバーの`"Server started."`ログ出力を待機した上で、単一SSHセッション内のバッチ送信（`sleep 0.3`間隔）によりアクティブワールドのルール（`difficulty`, `gamerule`）を反映し、直後の`docker logs`増分から全ルールの適用完了メッセージを照合検証する。送信エラー・不一致時は**最大3回**（3秒→6秒バックオフ）再試行する。
+    - **起動時・ワールド切替時の3回失敗（および切替後の起動待機タイムアウト）**: 未設定ワールドへの入場を防ぐため**フェイルクローズ**（起動時はDNSを更新せずコンテナ＋GCEインスタンスを自動停止、ワールド切替時はコンテナを即時停止）し、Discordへ赤色エラーEmbedを通知する。
+    - **同一ワールドHot Reload時の3回失敗**: プレイ中の強制切断を避けるため、ゲーム内`say`警告＋Discord赤色アラートEmbedのみ通知する。
 
 ---
 
@@ -110,12 +116,12 @@ graph TD
   ポート`80/tcp`・`8080/tcp`（Cloudflare経由のGitHub Webhook受信用）、ポート`22/tcp`（GCP IAP `35.235.240.0/20`からのSSH用）、ポート`19132/tcp`（Minecraft Bedrock NetherNetシグナリング用）、ポート`19132/udp`・`19140-19155/udp`（Minecraft Bedrockゲーム通信用）、およびVPC内部通信（`10.128.0.0/9`）のINGRESS通信を許可。
 - **起動時自動ディザスタリカバリ ＆ NetherNet構成 (`minecraft-startup.sh`)**:
   コンテナ起動時に永続ボリューム内の`/data/server.properties`から`level-name`と`level-seed`を読み取り（未作成時は`kiseki`）、`/data/worlds/<level-name>`が存在しない場合はGCSバケットから該当ワールドの最新バックアップアーカイブ（`world-data-<level-name>.tar.gz`、フォールバックとして`.tar.xz`）を自動ダウンロード・解凍して復旧。`itzg/minecraft-bedrock-server:latest`の最新イメージを`docker pull`（および不要なdanglingイメージを整理）した上で、GCEメタデータサーバーからインスタンスの外部IPv4アドレスを取得し、`TRANSPORT=nethernet`および`SERVER_UDP_PORTS="<external_ip>:19140-19155:19140-19155"`を指定してコンテナを起動。
-- **コンテナログ容量制限**: `max-size=30m, max-file=3`によりディスク容量枯渇を防止。
+- **コンテナログ容量制限 ＆ Cloud Logging転送**: Dockerドライバは`json-file`（`max-size=30m, max-file=3`）を維持してディスク枯渇を防ぎつつ、`minecraft01`のCOSメタデータ`google-logging-enabled = "true"`で`cos_containers`へ無料枠内で転送（`google-monitoring-enabled`は未設定）。
 - **Native / Rootless Podmanテストランナー (`test-terraform.sh`)**:
   - 公式コンテナイメージ（`docker.io/hashicorp/terraform:1.11.4`）をRootless Podman上で実行、またはネイティブの`terraform` CLIで同一のテストを実行可能。
   - リポジトリルートを`/workspace`へマウントし（`fmt -check`時は`:ro`）、`-backend=false`によりホスト改変とクレデンシャル漏洩を遮断しつつ`../apps/`配下のファイルハッシュ参照（`filesha1`）および`override_during = plan`を検証。
 - **ネイティブ仕様アサーション (`*.tftest.hcl`)**:
-  - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定の検証（全5件）。
+  - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定・Cloud Logging有効化＆Monitoring無効化の検証（全6件）。
   - `moneyforwardme-to-bigquery_test.tftest.hcl`: BigQueryデータセット・テーブル・重複排除ビュー、Secret Manager、Cloud Runサービス、IAM最小権限、GCE `systemd timer`設定の検証（全5件）。
 
 ---
@@ -128,7 +134,7 @@ graph TD
 # 全モジュールのテストを一括実行
 make test
 
-# モジュール別: Minecraft Controller (Go Bot: 14件)
+# モジュール別: Minecraft Controller (Go Bot: 22件)
 make test-minecraft-controller
 
 # モジュール別: マネーフォワードME to BigQuery (Python & Shell)
@@ -137,8 +143,8 @@ make test-moneyforwardme-to-bigquery-python  # pytest (34件)
 make test-moneyforwardme-to-bigquery-shell   # bash (12件)
 
 # モジュール別: インフラ (Terraform 品質ゲート)
-make test-infra                             # 全インフラテスト (10件)
-make test-infra-minecraft                   # Minecraft & コアインフラテスト (5件)
+make test-infra                             # 全インフラテスト (11件)
+make test-infra-minecraft                   # Minecraft & コアインフラテスト (6件)
 make test-infra-moneyforwardme-to-bigquery  # マネーフォワードMEインフラテスト (5件)
 ```
 
