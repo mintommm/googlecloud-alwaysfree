@@ -139,8 +139,8 @@ make test-minecraft-controller
 
 # モジュール別: マネーフォワードME to BigQuery (Python & Shell)
 make test-moneyforwardme-to-bigquery
-make test-moneyforwardme-to-bigquery-python  # pytest (34件)
-make test-moneyforwardme-to-bigquery-shell   # bash (12件)
+make test-moneyforwardme-to-bigquery-python  # pytest (35件)
+make test-moneyforwardme-to-bigquery-shell   # bash (13件)
 
 # モジュール別: インフラ (Terraform 品質ゲート)
 make test-infra                             # 全インフラテスト (11件)
