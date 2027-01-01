@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -51,87 +50,6 @@ func TestVerifyHMACSignature(t *testing.T) {
 	invalidSignature := "sha256=0000000000000000000000000000000000000000000000000000000000000000"
 	if verifyHMACSignature(payload, invalidSignature, secret) {
 		t.Errorf("verifyHMACSignature() passed for invalid signature")
-	}
-}
-
-func TestGCPMetadataExternalIPMock(t *testing.T) {
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flavor := r.Header.Get("Metadata-Flavor")
-		if flavor != "Google" {
-			http.Error(w, "Forbidden: Missing Metadata-Flavor header", http.StatusForbidden)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("34.120.10.5\n"))
-	}))
-	defer mockServer.Close()
-
-	req, err := http.NewRequest("GET", mockServer.URL, nil)
-	if err != nil {
-		t.Fatalf("Failed to create request: %v", err)
-	}
-	req.Header.Set("Metadata-Flavor", "Google")
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Failed to execute request: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("Failed to read body: %v", err)
-	}
-	if strings.TrimSpace(string(body)) != "34.120.10.5" {
-		t.Errorf("Expected IP 34.120.10.5, got %s", strings.TrimSpace(string(body)))
-	}
-}
-
-func TestCloudflareDNSEnvelopeMock(t *testing.T) {
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := r.Header.Get("Authorization")
-		if authHeader != "Bearer test_cf_api_token" {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		response := map[string]interface{}{
-			"success":  true,
-			"errors":   []interface{}{},
-			"messages": []interface{}{},
-			"result": []map[string]interface{}{
-				{
-					"id":      "record_id_12345",
-					"type":    "A",
-					"name":    "alwaysfree.krmtn.org",
-					"content": "34.120.10.5",
-					"proxied": true,
-				},
-			},
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(response)
-	}))
-	defer mockServer.Close()
-
-	req, _ := http.NewRequest("GET", mockServer.URL, nil)
-	req.Header.Set("Authorization", "Bearer test_cf_api_token")
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Failed to execute request: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", resp.StatusCode)
 	}
 }
 

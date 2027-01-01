@@ -113,14 +113,6 @@ func getMinecraftInstanceStatusAndIP() (string, string, error) {
 	return status, ip, nil
 }
 
-func getMinecraftInstanceIP() (string, error) {
-	_, ip, err := getMinecraftInstanceStatusAndIP()
-	if err != nil {
-		return "", err
-	}
-	return ip, nil
-}
-
 func manageStreamLifecycle(dg *discordgo.Session) {
 	streamMu.Lock()
 	if streamCancel != nil {
@@ -206,10 +198,9 @@ const (
 	BotSSHKeyPath         = "/root/.ssh/bot_id_ed25519"
 )
 
-func startLogStreamProcess(ctx context.Context, dg *discordgo.Session) error {
-	var cmd *exec.Cmd
+func buildSSHCommand(ctx context.Context, commandLine string) *exec.Cmd {
 	if _, err := os.Stat(BotSSHKeyPath); err == nil {
-		cmd = exec.CommandContext(ctx, "ssh",
+		return exec.CommandContext(ctx, "ssh",
 			"-i", BotSSHKeyPath,
 			"-o", "StrictHostKeyChecking=no",
 			"-o", "UserKnownHostsFile=/dev/null",
@@ -217,18 +208,21 @@ func startLogStreamProcess(ctx context.Context, dg *discordgo.Session) error {
 			"-o", "ServerAliveCountMax=3",
 			"-o", "ConnectTimeout=5",
 			"bot@"+MinecraftInternalHost,
-			"sudo docker logs -f --tail=20 minecraft-bedrock",
-		)
-	} else {
-		cmd = exec.CommandContext(ctx, "gcloud", "compute", "ssh", InstanceName,
-			"--zone="+Zone,
-			"--internal-ip",
-			"--quiet",
-			"--ssh-flag=-o ServerAliveInterval=15",
-			"--ssh-flag=-o ServerAliveCountMax=3",
-			"--command=sudo docker logs -f --tail=20 minecraft-bedrock",
+			commandLine,
 		)
 	}
+	return exec.CommandContext(ctx, "gcloud", "compute", "ssh", InstanceName,
+		"--zone="+Zone,
+		"--internal-ip",
+		"--quiet",
+		"--ssh-flag=-o ServerAliveInterval=15",
+		"--ssh-flag=-o ServerAliveCountMax=3",
+		"--command="+commandLine,
+	)
+}
+
+func startLogStreamProcess(ctx context.Context, dg *discordgo.Session) error {
+	cmd := buildSSHCommand(ctx, "sudo docker logs -f --tail=20 minecraft-bedrock")
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -404,7 +398,7 @@ func parseServerPropertiesLevelName(content string) string {
 }
 
 // Read server.properties from the running container, or via a lightweight alpine mount if the container is currently stopped.
-func getServerPropertiesWorldIDWithErr() (string, error) {
+func getServerPropertiesWorldID() (string, error) {
 	cmd := `sudo docker exec minecraft-bedrock sh -c 'cat /data/server.properties 2>/dev/null' 2>/dev/null || sudo docker run --rm -v minecraft-data:/data:ro alpine sh -c 'cat /data/server.properties 2>/dev/null' 2>/dev/null || true`
 	out, err := executeRemoteCommandWithTimeout(cmd, 15*time.Second)
 	if err != nil {
@@ -413,16 +407,8 @@ func getServerPropertiesWorldIDWithErr() (string, error) {
 	return parseServerPropertiesLevelName(out), nil
 }
 
-func getServerPropertiesWorldID() string {
-	worldID, err := getServerPropertiesWorldIDWithErr()
-	if err != nil {
-		return ""
-	}
-	return worldID
-}
-
 func resolveBackupTargetWorldID() string {
-	if propsID := getServerPropertiesWorldID(); propsID != "" {
+	if propsID, err := getServerPropertiesWorldID(); err == nil && propsID != "" {
 		return propsID
 	}
 	if resolved, err := loadResolvedWorld(); err == nil {
@@ -535,32 +521,11 @@ func executeFailClosedShutdown(stopInstance bool) {
 	}
 }
 
-func executeRemoteCommandGetStdout(commandLine string) (string, error) {
-	return executeRemoteCommandWithTimeout(commandLine, 60*time.Second)
-}
-
 func executeRemoteCommandWithTimeout(commandLine string, timeout time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	var cmd *exec.Cmd
-	if _, err := os.Stat(BotSSHKeyPath); err == nil {
-		cmd = exec.CommandContext(ctx, "ssh",
-			"-i", BotSSHKeyPath,
-			"-o", "StrictHostKeyChecking=no",
-			"-o", "UserKnownHostsFile=/dev/null",
-			"-o", "ConnectTimeout=5",
-			"bot@"+MinecraftInternalHost,
-			commandLine,
-		)
-	} else {
-		cmd = exec.CommandContext(ctx, "gcloud", "compute", "ssh", InstanceName,
-			"--zone="+Zone,
-			"--internal-ip",
-			"--quiet",
-			"--command="+commandLine,
-		)
-	}
+	cmd := buildSSHCommand(ctx, commandLine)
 
 	var stdoutBuf, stderrBuf strings.Builder
 	cmd.Stdout = &stdoutBuf
@@ -574,31 +539,17 @@ func executeRemoteCommandWithTimeout(commandLine string, timeout time.Duration) 
 }
 
 func isGCEInstanceRunning() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	if token, err := getGCEMetadataAccessToken(ctx, "http://metadata.google.internal"); err == nil {
-		if status, _, err := fetchGCEInstanceStatusAndIP(ctx, "https://compute.googleapis.com", token, GCPProjectID, Zone, InstanceName); err == nil {
-			return status == "RUNNING"
-		}
-	}
-
-	cmd := exec.CommandContext(ctx, "gcloud", "compute", "instances", "describe", InstanceName,
-		"--zone="+Zone, "--format=get(status)")
-	out, err := cmd.Output()
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(string(out)) == "RUNNING"
+	status, _, err := getMinecraftInstanceStatusAndIP()
+	return err == nil && status == "RUNNING"
 }
 
 func syncOnlinePlayersDirect(dg *discordgo.Session) {
-	_, err := executeRemoteCommandGetStdout("sudo docker exec minecraft-bedrock send-command list")
+	_, err := executeRemoteCommandWithTimeout("sudo docker exec minecraft-bedrock send-command list", 60*time.Second)
 	if err != nil {
 		return
 	}
 	time.Sleep(500 * time.Millisecond)
-	logOut, err := executeRemoteCommandGetStdout("sudo docker logs --tail=5 minecraft-bedrock")
+	logOut, err := executeRemoteCommandWithTimeout("sudo docker logs --tail=5 minecraft-bedrock", 60*time.Second)
 	if err != nil {
 		return
 	}

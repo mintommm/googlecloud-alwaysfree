@@ -170,7 +170,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			)
 			if err = exec.CommandContext(startCtx, "gcloud", "compute", "instances", "start", InstanceName, "--zone="+Zone, "--quiet").Run(); err != nil {
 				err = fmt.Errorf("instance start failed: %w", err)
-			} else if ip, err = getMinecraftInstanceIP(); err != nil {
+			} else if _, ip, err = getMinecraftInstanceStatusAndIP(); err != nil {
 				executeFailClosedShutdown(true)
 				err = fmt.Errorf("instance IP lookup failed: %w", err)
 			} else if resolvedWorld, err = applyGitOpsChanges(true); err != nil {
@@ -271,7 +271,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 
 		go func() {
 			remoteCommand := fmt.Sprintf("sudo docker exec minecraft-bedrock send-command %q", cleanCmd)
-			_, err := executeRemoteCommandGetStdout(remoteCommand)
+			_, err := executeRemoteCommandWithTimeout(remoteCommand, 60*time.Second)
 			if err != nil {
 				_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
 					Embeds: []*discordgo.MessageEmbed{

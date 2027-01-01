@@ -11,6 +11,41 @@ import (
 	"github.com/cloudflare/cloudflare-go"
 )
 
+func upsertDNSARecord(ctx context.Context, api *cloudflare.API, zoneID, name, ip string, ttl int, proxied bool) (bool, error) {
+	records, _, err := api.ListDNSRecords(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.ListDNSRecordsParams{
+		Name: name,
+		Type: "A",
+	})
+	if err != nil {
+		return false, err
+	}
+
+	if len(records) > 0 {
+		curProxied := records[0].Proxied != nil && *records[0].Proxied
+		if records[0].Content == ip && curProxied == proxied && (ttl == 0 || records[0].TTL == ttl) {
+			return false, nil
+		}
+		_, err = api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.UpdateDNSRecordParams{
+			ID:      records[0].ID,
+			Type:    "A",
+			Name:    name,
+			Content: ip,
+			TTL:     ttl,
+			Proxied: &proxied,
+		})
+		return err == nil, err
+	}
+
+	_, err = api.CreateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.CreateDNSRecordParams{
+		Type:    "A",
+		Name:    name,
+		Content: ip,
+		TTL:     ttl,
+		Proxied: &proxied,
+	})
+	return err == nil, err
+}
+
 func updateSelfDDNS() {
 	logger := componentLogger("ddns")
 	if CFAPIToken == "" || CFZoneID == "" {
@@ -33,43 +68,14 @@ func updateSelfDDNS() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	records, _, err := api.ListDNSRecords(ctx, cloudflare.ZoneIdentifier(CFZoneID), cloudflare.ListDNSRecordsParams{
-		Name: "alwaysfree.krmtn.org",
-		Type: "A",
-	})
+	updated, err := upsertDNSARecord(ctx, api, CFZoneID, "alwaysfree.krmtn.org", ip, 0, true)
 	if err != nil {
-		logger.Error("failed to list DNS records", "record", "alwaysfree.krmtn.org", "err", err)
+		logger.Error("failed to upsert self DDNS record", "record", "alwaysfree.krmtn.org", "ip", ip, "err", err)
 		return
 	}
-
-	proxied := true
-	if len(records) > 0 {
-		if records[0].Content == ip {
-			logger.Info("self DDNS record already up to date", "record", "alwaysfree.krmtn.org", "ip", ip)
-			return
-		}
-		_, err = api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(CFZoneID), cloudflare.UpdateDNSRecordParams{
-			ID:      records[0].ID,
-			Type:    "A",
-			Name:    "alwaysfree.krmtn.org",
-			Content: ip,
-			Proxied: &proxied,
-		})
-		if err != nil {
-			logger.Error("failed to update self DDNS record", "record", "alwaysfree.krmtn.org", "ip", ip, "err", err)
-			return
-		}
-	} else {
-		_, err = api.CreateDNSRecord(ctx, cloudflare.ZoneIdentifier(CFZoneID), cloudflare.CreateDNSRecordParams{
-			Type:    "A",
-			Name:    "alwaysfree.krmtn.org",
-			Content: ip,
-			Proxied: &proxied,
-		})
-		if err != nil {
-			logger.Error("failed to create self DDNS record", "record", "alwaysfree.krmtn.org", "ip", ip, "err", err)
-			return
-		}
+	if !updated {
+		logger.Info("self DDNS record already up to date", "record", "alwaysfree.krmtn.org", "ip", ip)
+		return
 	}
 	logger.Info("self DDNS record updated", "record", "alwaysfree.krmtn.org", "ip", ip, "proxied", true)
 }
@@ -95,38 +101,7 @@ func updateMinecraftDNS(ip string) error {
 }
 
 func updateMinecraftDNSWithAPI(ctx context.Context, api *cloudflare.API, zoneID, ip string) error {
-	records, _, err := api.ListDNSRecords(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.ListDNSRecordsParams{
-		Name: "minecraft.krmtn.org",
-		Type: "A",
-	})
-	if err != nil {
-		return err
-	}
-
-	proxied := false
-	if len(records) > 0 {
-		isUnproxied := records[0].Proxied == nil || !*records[0].Proxied
-		if records[0].Content == ip && records[0].TTL == MinecraftDNSTTL && isUnproxied {
-			return nil
-		}
-		_, err = api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.UpdateDNSRecordParams{
-			ID:      records[0].ID,
-			Type:    "A",
-			Name:    "minecraft.krmtn.org",
-			Content: ip,
-			TTL:     MinecraftDNSTTL,
-			Proxied: &proxied,
-		})
-		return err
-	}
-
-	_, err = api.CreateDNSRecord(ctx, cloudflare.ZoneIdentifier(zoneID), cloudflare.CreateDNSRecordParams{
-		Type:    "A",
-		Name:    "minecraft.krmtn.org",
-		Content: ip,
-		TTL:     MinecraftDNSTTL,
-		Proxied: &proxied,
-	})
+	_, err := upsertDNSARecord(ctx, api, zoneID, "minecraft.krmtn.org", ip, MinecraftDNSTTL, false)
 	return err
 }
 

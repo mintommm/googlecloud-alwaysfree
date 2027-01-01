@@ -427,7 +427,7 @@ sudo google_metadata_script_runner startup`, world.ID, world.Seed)
 }
 
 func switchWorldIfNeeded(world *ResolvedWorldConfig, beforeSwitch func(prevWorldID string) error) (string, error) {
-	currentWorldID, lookupErr := getServerPropertiesWorldIDWithErr()
+	currentWorldID, lookupErr := getServerPropertiesWorldID()
 	if lookupErr != nil {
 		return "", fmt.Errorf("現在のワールド確認に失敗しました: %w", lookupErr)
 	}
