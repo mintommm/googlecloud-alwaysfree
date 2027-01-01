@@ -109,45 +109,56 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	case "start":
 		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{Content: "🚀 サーバー起動要求を送信しました。DNS更新およびワールド準備・ルール適用を行っています..."},
+			Data: &discordgo.InteractionResponseData{Content: "🚀 サーバー起動要求を送信しました。ワールド準備・ルール検証後に DNS を更新します..."},
 		})
 		go func() {
 			startCtx, startCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer startCancel()
-			cmdStart := exec.CommandContext(startCtx, "gcloud", "compute", "instances", "start", InstanceName, "--zone="+Zone, "--quiet")
-			if err := cmdStart.Run(); err != nil {
-				_, _ = s.ChannelMessageSend(i.ChannelID, fmt.Sprintf("❌ GCE 起動失敗: %v", err))
-				return
-			}
 
-			ip, err := getMinecraftInstanceIP()
+			resolvedWorld, ip, propagated, err := runStartupSequence(startCtx, startupSteps{
+				startInstance: func(ctx context.Context) error {
+					return exec.CommandContext(ctx, "gcloud", "compute", "instances", "start", InstanceName, "--zone="+Zone, "--quiet").Run()
+				},
+				getIP: getMinecraftInstanceIP,
+				applyRules: func() (*ResolvedWorldConfig, error) {
+					w, _, applyErr := applyGitOpsChangesWithOptions(gitOpsApplyOptions{
+						suppressSuccessNotify: true,
+						suppressErrorNotify:   true,
+						failClosedOnSwitch:    true,
+						isStartup:             true,
+					})
+					return w, applyErr
+				},
+				updateDNS: updateMinecraftDNS,
+				waitDNS: func(targetIP string) bool {
+					return waitForDNSPropagation(targetIP, 30*time.Second)
+				},
+				failClosedShutdown: func() {
+					executeFailClosedShutdown(true)
+				},
+			})
+
 			if err != nil {
-				_, _ = s.ChannelMessageSend(i.ChannelID, fmt.Sprintf("⚠️ インスタンス IP 取得失敗: %v", err))
+				_, _ = s.ChannelMessageSendEmbed(i.ChannelID, &discordgo.MessageEmbed{
+					Title:       "❌ サーバー起動を中止しました",
+					Description: fmt.Sprintf("ワールドルールの検証・適用を3回試行しましたが失敗したため、安全のためサーバーを自動停止しました（DNS は更新していません）。\n**詳細**: %v", err),
+					Color:       0xE74C3C,
+					Timestamp:   time.Now().Format(time.RFC3339),
+				})
 				return
 			}
 
-			if err := updateMinecraftDNS(ip); err != nil {
-				componentLogger("dns").Error("failed to update minecraft DNS record", "record", "minecraft.krmtn.org", "ip", ip, "err", err)
-			}
-
-			propagated := waitForDNSPropagation(ip, 30*time.Second)
-			statusNote := "DNS 反映完了 ✅"
-			if !propagated {
-				statusNote = "DNS 伝播中 (数分かかる場合があります) ⏳"
-			}
-
-			resolvedWorld, gitOpsErr := applyGitOpsChanges()
 			worldLabel := "kiseki"
 			if resolvedWorld != nil {
 				worldLabel = resolvedWorld.DisplayLabel()
 			}
-			ruleNote := "ワールドルール適用完了 ✅"
-			if gitOpsErr != nil {
-				ruleNote = fmt.Sprintf("ワールドルール適用エラー ⚠️ (%v)", gitOpsErr)
+			statusNote := "DNS 反映完了 ✅"
+			if !propagated {
+				statusNote = "DNS 伝播中 (最大1分ほどかかる場合があります) ⏳"
 			}
 
-			msg := fmt.Sprintf("%s 🟢 **マインクラフトサーバーの起動が完了しました！**\nワールド: %s (%s)\nサーバーアドレス: `minecraft.krmtn.org`\nIPアドレス: `%s` (%s)",
-				callerMention, worldLabel, ruleNote, ip, statusNote)
+			msg := fmt.Sprintf("%s 🟢 **マインクラフトサーバーの起動が完了しました！**\nワールド: %s (ルール検証完了 ✅)\nサーバーアドレス: `minecraft.krmtn.org`\nIPアドレス: `%s` (%s)",
+				callerMention, worldLabel, ip, statusNote)
 			_, _ = s.ChannelMessageSend(i.ChannelID, msg)
 			go manageStreamLifecycle(s)
 		}()

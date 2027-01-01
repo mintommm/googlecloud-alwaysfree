@@ -416,6 +416,26 @@ func executeOfflineBackupSequence(dg *discordgo.Session) {
 	}
 }
 
+// executeFailClosedShutdown stops and removes the Bedrock container immediately
+// so players cannot enter an unconfigured world. On startup failures,
+// stopInstance should be true to also stop the GCE instance.
+func executeFailClosedShutdown(stopInstance bool) {
+	logger := componentLogger("gce")
+	logger.Error("initiating fail-closed shutdown", "stop_instance", stopInstance)
+
+	_, _ = executeRemoteCommandWithTimeout("sudo docker stop -t 10 minecraft-bedrock || true", 60*time.Second)
+	_, _ = executeRemoteCommandWithTimeout("sudo docker rm -f minecraft-bedrock || true", 30*time.Second)
+	stopLogStream()
+
+	if stopInstance {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer stopCancel()
+		if err := exec.CommandContext(stopCtx, "gcloud", "compute", "instances", "stop", InstanceName, "--zone="+Zone, "--quiet").Run(); err != nil {
+			logger.Error("failed to stop GCE instance during fail-closed shutdown", "instance", InstanceName, "err", err)
+		}
+	}
+}
+
 func executeRemoteCommandGetStdout(commandLine string) (string, error) {
 	return executeRemoteCommandWithTimeout(commandLine, 60*time.Second)
 }

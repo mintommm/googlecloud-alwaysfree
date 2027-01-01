@@ -10,12 +10,23 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	defaultRuleApplyMaxAttempts = 3
+)
+
+var (
+	defaultRuleApplyRetryDelays = []time.Duration{3 * time.Second, 6 * time.Second}
+	regexDifficultySet          = regexp.MustCompile(`(?i)set\s+(?:the\s+)?game\s+difficulty\s+to\s+([a-z0-9]+)`)
+	regexGameruleSet            = regexp.MustCompile(`(?i)game\s+rule\s+([a-z0-9_]+)\s+has\s+been\s+updated\s+to\s+([a-z0-9_-]+)`)
 )
 
 type WorldEntry struct {
@@ -39,6 +50,7 @@ type ResolvedWorldConfig struct {
 	Emoji    string
 	Seed     string
 	Commands []string
+	Rules    map[string]string
 }
 
 func (w *ResolvedWorldConfig) DisplayLabel() string {
@@ -56,6 +68,28 @@ func (w *ResolvedWorldConfig) DisplayLabel() string {
 		return w.ID
 	}
 	return fmt.Sprintf("%s (`%s`)", strings.Join(parts, " "), w.ID)
+}
+
+func normalizeDifficulty(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "p", "peaceful":
+		return "peaceful"
+	case "1", "e", "easy":
+		return "easy"
+	case "2", "n", "normal":
+		return "normal"
+	case "3", "h", "hard":
+		return "hard"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func normalizeRuleValue(key, raw string) string {
+	if strings.EqualFold(key, "difficulty") {
+		return normalizeDifficulty(raw)
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func parseWorldConfig(yamlBytes []byte) (*WorldConfig, error) {
@@ -144,8 +178,12 @@ func resolveWorldConfig(yamlBytes []byte) (*ResolvedWorldConfig, error) {
 	}
 	sort.Strings(keys)
 
+	rules := make(map[string]string, len(keys))
 	for _, k := range keys {
 		v := mergedSettings[k]
+		valStr := fmt.Sprintf("%v", v)
+		normKey := strings.ToLower(strings.TrimSpace(k))
+		rules[normKey] = normalizeRuleValue(normKey, valStr)
 		if k == "difficulty" {
 			cmds = append(cmds, fmt.Sprintf("difficulty %v", v))
 		} else {
@@ -159,6 +197,7 @@ func resolveWorldConfig(yamlBytes []byte) (*ResolvedWorldConfig, error) {
 		Emoji:    targetWorld.Emoji,
 		Seed:     seedStr,
 		Commands: cmds,
+		Rules:    rules,
 	}, nil
 }
 
@@ -170,8 +209,7 @@ func loadResolvedWorld() (*ResolvedWorldConfig, error) {
 	return resolveWorldConfig(yamlBytes)
 }
 
-// Prefer server.properties over worlds.yaml so backups target the world actually mounted on disk even before a pending world switch is applied.
-
+// Batch commands into a single SSH execution with 0.3s pacing to avoid per-command SSH handshake overhead and console stdin pipe contention.
 func buildBatchSendCommandScript(cmds []string) string {
 	var lines []string
 	lines = append(lines, "set -e")
@@ -182,6 +220,121 @@ func buildBatchSendCommandScript(cmds []string) string {
 		lines = append(lines, fmt.Sprintf("sudo docker exec minecraft-bedrock send-command %q", cmdStr))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// buildApplyAndVerifyRulesScript records the current container log line count,
+// sends all rule commands, waits briefly for Bedrock console output, and prints
+// only the lines emitted during this attempt for read-back verification.
+func buildApplyAndVerifyRulesScript(cmds []string) string {
+	var lines []string
+	lines = append(lines, "set -e")
+	lines = append(lines, "START_LINE=$(sudo docker logs minecraft-bedrock 2>&1 | wc -l)")
+	for idx, cmdStr := range cmds {
+		if idx > 0 {
+			lines = append(lines, "sleep 0.3")
+		}
+		lines = append(lines, fmt.Sprintf("sudo docker exec minecraft-bedrock send-command %q", cmdStr))
+	}
+	lines = append(lines, "sleep 1.5")
+	lines = append(lines, "sudo docker logs minecraft-bedrock 2>&1 | tail -n +$((START_LINE + 1))")
+	return strings.Join(lines, "\n")
+}
+
+func verifyRuleApplicationOutput(expectedRules map[string]string, output string) error {
+	if len(expectedRules) == 0 {
+		return nil
+	}
+
+	observed := make(map[string]string)
+	for _, line := range strings.Split(output, "\n") {
+		if m := regexDifficultySet.FindStringSubmatch(line); len(m) > 1 {
+			observed["difficulty"] = normalizeDifficulty(m[1])
+		}
+		if m := regexGameruleSet.FindStringSubmatch(line); len(m) > 2 {
+			ruleName := strings.ToLower(strings.TrimSpace(m[1]))
+			observed[ruleName] = normalizeRuleValue(ruleName, m[2])
+		}
+	}
+
+	var keys []string
+	for k := range expectedRules {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var issues []string
+	for _, k := range keys {
+		want := normalizeRuleValue(k, expectedRules[k])
+		got, ok := observed[k]
+		if !ok {
+			issues = append(issues, fmt.Sprintf("%s (not confirmed, expected %s)", k, want))
+		} else if got != want {
+			issues = append(issues, fmt.Sprintf("%s (got %s, expected %s)", k, got, want))
+		}
+	}
+
+	if len(issues) > 0 {
+		return fmt.Errorf("未反映・不一致ルール: %s", strings.Join(issues, ", "))
+	}
+	return nil
+}
+
+func applyWorldRulesWithRetry(
+	ctx context.Context,
+	world *ResolvedWorldConfig,
+	maxAttempts int,
+	retryDelays []time.Duration,
+	runner func(string) (string, error),
+	onRetry func(attempt, maxAttempts int, err error),
+) error {
+	if world == nil {
+		return fmt.Errorf("ワールド設定が nil です")
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = defaultRuleApplyMaxAttempts
+	}
+
+	script := buildApplyAndVerifyRulesScript(world.Commands)
+	logger := componentLogger("gitops")
+	var lastErr error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		out, err := runner(script)
+		if err != nil {
+			lastErr = fmt.Errorf("ルール送信エラー: %w", err)
+		} else if verifyErr := verifyRuleApplicationOutput(world.Rules, out); verifyErr != nil {
+			lastErr = verifyErr
+		} else {
+			logger.Info("world rules verified", "world", world.ID, "attempt", attempt, "rules_count", len(world.Rules))
+			return nil
+		}
+
+		logger.Warn("world rule application attempt failed",
+			"world", world.ID,
+			"attempt", attempt,
+			"max_attempts", maxAttempts,
+			"err", lastErr,
+		)
+
+		if attempt < maxAttempts {
+			if onRetry != nil {
+				onRetry(attempt+1, maxAttempts, lastErr)
+			}
+			var delay time.Duration
+			if attempt-1 < len(retryDelays) {
+				delay = retryDelays[attempt-1]
+			}
+			if delay > 0 {
+				select {
+				case <-ctx.Done():
+					return fmt.Errorf("ルール再適用がキャンセルされました (%v): %w", lastErr, ctx.Err())
+				case <-time.After(delay):
+				}
+			}
+		}
+	}
+
+	return fmt.Errorf("%d回試行しましたがワールドルールの反映を確認できませんでした: %w", maxAttempts, lastErr)
 }
 
 // Wait for google-startup-scripts.service to finish first so commands are not sent to a stale --restart=always container that minecraft-startup.sh is about to stop and recreate.
@@ -312,7 +465,9 @@ func startWebhookServer() {
 
 		go func() {
 			componentLogger("webhook").Info("config repository webhook received; starting hot reload")
-			_, _ = applyGitOpsChanges()
+			_, _, _ = applyGitOpsChangesWithOptions(gitOpsApplyOptions{
+				failClosedOnSwitch: true,
+			})
 		}()
 
 		w.WriteHeader(http.StatusOK)
@@ -340,7 +495,22 @@ func verifyHMACSignature(body []byte, signature, secret string) bool {
 	return hmac.Equal([]byte(signature), []byte(expectedSig))
 }
 
+type gitOpsApplyOptions struct {
+	suppressSuccessNotify bool
+	suppressErrorNotify   bool
+	failClosedOnSwitch    bool
+	isStartup             bool
+	onRetry               func(attempt, maxAttempts int, err error)
+}
+
 func applyGitOpsChanges() (*ResolvedWorldConfig, error) {
+	resolved, _, err := applyGitOpsChangesWithOptions(gitOpsApplyOptions{
+		failClosedOnSwitch: true,
+	})
+	return resolved, err
+}
+
+func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfig, bool, error) {
 	gitOpsMu.Lock()
 	defer gitOpsMu.Unlock()
 
@@ -353,30 +523,39 @@ func applyGitOpsChanges() (*ResolvedWorldConfig, error) {
 	yamlBytes, err := os.ReadFile(repoDir + "/worlds.yaml")
 	if err != nil {
 		componentLogger("gitops").Error("failed to read worlds.yaml", "err", err)
-		notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の読み取りに失敗しました: %v", err))
-		return nil, err
+		if !opts.suppressErrorNotify {
+			notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の読み取りに失敗しました: %v", err))
+		}
+		return nil, false, err
 	}
 
 	resolvedWorld, err := resolveWorldConfig(yamlBytes)
 	if err != nil {
 		componentLogger("gitops").Error("world config validation failed", "err", err)
-		notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の事前検証に失敗したため、設定の反映をスキップしました。\n**エラー内容**: %v", err))
-		return nil, err
+		if !opts.suppressErrorNotify {
+			notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の事前検証に失敗したため、設定の反映をスキップしました。\n**エラー内容**: %v", err))
+		}
+		return nil, false, err
 	}
 
 	if !isGCEInstanceRunning() {
 		componentLogger("gitops").Info("skipping rule application because instance is stopped", "world", resolvedWorld.ID)
-		notifyGitOpsInfo(fmt.Sprintf("サーバー停止中のため、`worlds.yaml` の変更（有効ワールド: %s）は次回起動時に反映されます。現在のワールドと異なる場合は起動後に切り替えが行われます。", resolvedWorld.DisplayLabel()))
-		return resolvedWorld, nil
+		if !opts.isStartup {
+			notifyGitOpsInfo(fmt.Sprintf("サーバー停止中のため、`worlds.yaml` の変更（有効ワールド: %s）は次回起動時に反映されます。現在のワールドと異なる場合は起動後に切り替えが行われます。", resolvedWorld.DisplayLabel()))
+		}
+		return resolvedWorld, false, nil
 	}
 
 	previousWorldID, err := switchWorldIfNeeded(resolvedWorld)
 	if err != nil {
 		componentLogger("gitops").Error("world switch failed", "world", resolvedWorld.ID, "err", err)
-		notifyGitOpsError(fmt.Sprintf("ワールド %s への切り替えに失敗しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
-		return resolvedWorld, err
+		if !opts.suppressErrorNotify {
+			notifyGitOpsError(fmt.Sprintf("ワールド %s への切り替えに失敗しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+		}
+		return resolvedWorld, false, err
 	}
-	if previousWorldID != "" {
+	switched := previousWorldID != ""
+	if switched {
 		notifyGitOpsInfo(fmt.Sprintf("ワールドを `%s` から %s へ切り替えます（旧ワールドのバックアップ済み）。", previousWorldID, resolvedWorld.DisplayLabel()))
 	}
 
@@ -385,20 +564,93 @@ func applyGitOpsChanges() (*ResolvedWorldConfig, error) {
 	defer readyCancel()
 	if err := waitForBedrockServerReady(readyCtx, 3*time.Second, resolvedWorld.ID); err != nil {
 		componentLogger("gitops").Error("bedrock server readiness wait failed", "world", resolvedWorld.ID, "err", err)
-		notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
-		return resolvedWorld, err
+		if !opts.suppressErrorNotify {
+			notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+		}
+		return resolvedWorld, switched, err
 	}
 
-	batchScript := buildBatchSendCommandScript(resolvedWorld.Commands)
-	if _, err := executeRemoteCommandWithTimeout(batchScript, 60*time.Second); err != nil {
-		componentLogger("gitops").Error("failed to send rule batch commands", "world", resolvedWorld.ID, "err", err)
-		notifyGitOpsError(fmt.Sprintf("ワールド %s へのゲーム内ルール適用に失敗しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
-		return resolvedWorld, err
+	applyCtx, applyCancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer applyCancel()
+	err = applyWorldRulesWithRetry(
+		applyCtx,
+		resolvedWorld,
+		defaultRuleApplyMaxAttempts,
+		defaultRuleApplyRetryDelays,
+		func(script string) (string, error) {
+			return executeRemoteCommandWithTimeout(script, 60*time.Second)
+		},
+		opts.onRetry,
+	)
+	if err != nil {
+		componentLogger("gitops").Error("world rule application failed after retries",
+			"world", resolvedWorld.ID,
+			"switched", switched,
+			"is_startup", opts.isStartup,
+			"err", err,
+		)
+		if opts.isStartup {
+			// Startup handler performs full fail-closed shutdown (container + GCE instance).
+			return resolvedWorld, switched, err
+		}
+		if switched && opts.failClosedOnSwitch {
+			executeFailClosedShutdown(false)
+			if !opts.suppressErrorNotify {
+				notifyGitOpsError(fmt.Sprintf("ワールド %s の設定適用が3回連続で失敗したため、安全のためサーバーを自動停止しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+			}
+			return resolvedWorld, switched, err
+		}
+		// In-place Hot Reload failure: warn players in-game and alert Discord without disconnecting active sessions.
+		_, _ = executeRemoteCommandWithTimeout(`sudo docker exec minecraft-bedrock send-command "say [WARNING] Failed to apply world rules. Please check Discord."`, 15*time.Second)
+		if !opts.suppressErrorNotify {
+			notifyGitOpsError(fmt.Sprintf("稼働中ワールド %s への設定適用が3回連続で失敗しました（プレイ中のため停止は行っていません）。ゲーム内に警告を送信しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
+		}
+		return resolvedWorld, switched, err
 	}
 
 	componentLogger("gitops").Info("world rules applied", "world", resolvedWorld.ID, "world_name", resolvedWorld.Name)
-	notifyGitOpsSuccess(resolvedWorld)
-	return resolvedWorld, nil
+	if !opts.suppressSuccessNotify {
+		notifyGitOpsSuccess(resolvedWorld)
+	}
+	return resolvedWorld, switched, nil
+}
+
+type startupSteps struct {
+	startInstance      func(ctx context.Context) error
+	getIP              func() (string, error)
+	applyRules         func() (*ResolvedWorldConfig, error)
+	updateDNS          func(ip string) error
+	waitDNS            func(ip string) bool
+	failClosedShutdown func()
+}
+
+// runStartupSequence enforces fail-closed startup ordering: world rules are
+// applied and verified BEFORE updating DNS. If rule verification fails, DNS is
+// never updated and failClosedShutdown stops the server.
+func runStartupSequence(ctx context.Context, steps startupSteps) (*ResolvedWorldConfig, string, bool, error) {
+	if err := steps.startInstance(ctx); err != nil {
+		return nil, "", false, fmt.Errorf("instance start failed: %w", err)
+	}
+
+	ip, err := steps.getIP()
+	if err != nil {
+		return nil, "", false, fmt.Errorf("instance IP lookup failed: %w", err)
+	}
+
+	resolvedWorld, err := steps.applyRules()
+	if err != nil {
+		if steps.failClosedShutdown != nil {
+			steps.failClosedShutdown()
+		}
+		return resolvedWorld, ip, false, err
+	}
+
+	if err := steps.updateDNS(ip); err != nil {
+		componentLogger("dns").Error("failed to update minecraft DNS record", "record", "minecraft.krmtn.org", "ip", ip, "err", err)
+	}
+
+	propagated := steps.waitDNS(ip)
+	return resolvedWorld, ip, propagated, nil
 }
 
 func notifyGitOpsError(reason string) {
