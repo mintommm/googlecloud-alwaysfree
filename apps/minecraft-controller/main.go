@@ -62,7 +62,7 @@ func init() {
 
 func main() {
 	if Zone == "" {
-		Zone = "asia-northeast1-a"
+		Zone = "asia-northeast1-b"
 	}
 	if InstanceName == "" {
 		InstanceName = "minecraft01"

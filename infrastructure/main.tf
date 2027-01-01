@@ -38,8 +38,7 @@ resource "google_compute_instance" "minecraft01" {
   }
 
   lifecycle {
-    prevent_destroy       = false
-    create_before_destroy = true
+    prevent_destroy = true
     ignore_changes = [
       boot_disk[0].initialize_params[0].image,
     ]

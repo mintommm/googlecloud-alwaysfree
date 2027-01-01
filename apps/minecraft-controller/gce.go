@@ -202,9 +202,12 @@ func stopLogStream() {
 }
 
 const (
-	MinecraftInternalHost = "minecraft01.asia-northeast1-a.c.mintommm-alwaysfree-gce.internal"
-	BotSSHKeyPath         = "/root/.ssh/bot_id_ed25519"
+	BotSSHKeyPath = "/root/.ssh/bot_id_ed25519"
 )
+
+func minecraftInternalHost() string {
+	return fmt.Sprintf("%s.%s.c.%s.internal", InstanceName, Zone, GCPProjectID)
+}
 
 func buildSSHCommand(ctx context.Context, commandLine string) *exec.Cmd {
 	if _, err := os.Stat(BotSSHKeyPath); err == nil {
@@ -215,7 +218,7 @@ func buildSSHCommand(ctx context.Context, commandLine string) *exec.Cmd {
 			"-o", "ServerAliveInterval=15",
 			"-o", "ServerAliveCountMax=3",
 			"-o", "ConnectTimeout=5",
-			"bot@"+MinecraftInternalHost,
+			"bot@"+minecraftInternalHost(),
 			commandLine,
 		)
 	}

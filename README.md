@@ -20,7 +20,7 @@ graph TD
         BOT -->|DDNS 自動更新| CF[Cloudflare API]
         BOT -->|Webhook リッスン :80| GH_CONFIG[設定リポジトリ Webhook]
         BOT -->|1時間サイレントバックアップ| GCS[GCS バケット (5世代バージョニング)]
-        BOT -->|Compute Engine REST API / VPC内部SSH| GCE_MC[minecraft01 (Bedrock Server: e2-highcpu-2)]
+        BOT -->|Compute Engine REST API / VPC内部SSH| GCE_MC[minecraft01 (Bedrock Server: c4d-highcpu-2)]
     end
 
     subgraph MONEYFORWARD_SYS ["マネーフォワードME 自動蓄積パイプライン"]
@@ -37,7 +37,7 @@ graph TD
   - `e2-micro` / `us-central1-a` / Debian 12 / GCP Always Free（無料枠）。
   - 24時間常駐し、Discordコマンド受信、Cloudflare DDNS更新、外部設定リポジトリからのWebhook受信を担当。
 - **Minecraftサーバーインスタンス (`minecraft01`)**:
-  - `e2-highcpu-2` / `asia-northeast1-a` / Container-Optimized OS (`cos-stable`) / オンデマンド運用（プレイ中のみ起動）。
+  - `c4d-highcpu-2`（2 vCPU / 3 GB RAM） / `asia-northeast1-b` / `10 GB hyperdisk-balanced`（無料ベースライン `3,000 IOPS`・`140 MiB/s` 固定）/ `GVNIC` / Container-Optimized OS (`cos-stable`) / `TICK_DISTANCE=10` / オンデマンド運用（プレイ中のみ起動）。
   - `e2-micro`で動かさない理由: `e2-micro`（1GB RAM）ではBedrockサーバーがメモリ不足でクラッシュするため、必要なリソースを持つインスタンスをプレイ時のみ起動してコストを抑える。
   - サービスアカウント構成: `always_free`と`minecraft01`の双方にCompute Engineデフォルトサービスアカウント（`cloud-platform`スコープ）を付与し、起動時のGCS自動リストア・バックアップ退避・Cloud Logging出力を行う。
 
@@ -122,7 +122,7 @@ graph TD
   - 公式コンテナイメージ（`docker.io/hashicorp/terraform:1.11.4`）を`podman` → `docker` → ネイティブ`terraform` CLIの順で自動選択し、同一のテストを実行可能。
   - リポジトリルートを`/workspace`へマウントし（`fmt -check`時は`:ro`）、`-backend=false`および各`*.tftest.hcl`先頭の`mock_provider "google" {}`により、GCP認証情報なしで`../apps/`配下のファイルハッシュ参照（`filesha1`）および`override_during = plan`を検証。
 - **ネイティブ仕様アサーション (`*.tftest.hcl`)**:
-  - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定・Cloud Logging有効化＆Monitoring無効化の検証（全6件）。
+  - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定・Cloud Logging有効化＆Monitoring無効化・C4D/Hyperdisk/`GVNIC`/`TICK_DISTANCE=10`設定の検証（全7件）。
   - `moneyforwardme-to-bigquery_test.tftest.hcl`: BigQueryデータセット・テーブル・重複排除ビュー、Secret Manager、Cloud Runサービス、IAM最小権限、GCE `systemd timer`設定の検証（全5件）。
 - **CI 品質ゲート (`.github/workflows/ci.yml` ＆ デプロイ前検証)**:
   - `pull_request` / `workflow_dispatch` で Go（`go vet`・`go test -race`・Linux amd64 ビルド）、Python & Shell（`make test-moneyforwardme-to-bigquery`）、Terraform（`1.11.4`: `fmt -check`・`validate`・`test`）の全3スイートを実行。
@@ -138,7 +138,7 @@ graph TD
 # 全モジュールのテストを一括実行
 make test
 
-# モジュール別: Minecraft Controller (Go Bot: 24件)
+# モジュール別: Minecraft Controller (Go Bot: 25件)
 make test-minecraft-controller
 
 # モジュール別: マネーフォワードME to BigQuery (Python & Shell)
@@ -147,8 +147,8 @@ make test-moneyforwardme-to-bigquery-python  # pytest (35件)
 make test-moneyforwardme-to-bigquery-shell   # bash (13件)
 
 # モジュール別: インフラ (Terraform 品質ゲート)
-make test-infra                             # 全インフラテスト (11件)
-make test-infra-minecraft                   # Minecraft & コアインフラテスト (6件)
+make test-infra                             # 全インフラテスト (12件)
+make test-infra-minecraft                   # Minecraft & コアインフラテスト (7件)
 make test-infra-moneyforwardme-to-bigquery  # マネーフォワードMEインフラテスト (5件)
 ```
 

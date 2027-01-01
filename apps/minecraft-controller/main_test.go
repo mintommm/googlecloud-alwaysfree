@@ -642,3 +642,23 @@ func TestUpdateMinecraftDNSWithAPI(t *testing.T) {
 		})
 	}
 }
+
+func TestMinecraftInternalHost(t *testing.T) {
+	origInstance := InstanceName
+	origZone := Zone
+	origProject := GCPProjectID
+	defer func() {
+		InstanceName = origInstance
+		Zone = origZone
+		GCPProjectID = origProject
+	}()
+
+	InstanceName = "minecraft01"
+	Zone = "asia-northeast1-b"
+	GCPProjectID = "mintommm-alwaysfree-gce"
+
+	want := "minecraft01.asia-northeast1-b.c.mintommm-alwaysfree-gce.internal"
+	if got := minecraftInternalHost(); got != want {
+		t.Errorf("minecraftInternalHost() = %q, want %q", got, want)
+	}
+}
