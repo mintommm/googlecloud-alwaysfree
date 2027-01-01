@@ -126,16 +126,6 @@ run "verify_minecraft01_cloud_logging" {
     condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "journalctl --vacuum-size=64M --vacuum-time=7d")
     error_message = "startup-script に journalctl の容量・期間制限 vacuum 設定が含まれていません"
   }
-
-  assert {
-    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "/run/google-fluentbit/") && strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "(docker\\.log\\.db|system\\.log\\.db|audit\\.log\\.db|journal\\.db)") && !strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "containers\\.log\\.db")
-    error_message = "startup-script の fluent-bit tmpfs 退避対象が in_systemd の 4 DB のみに限定されていません"
-  }
-
-  assert {
-    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "/etc/systemd/system/fluent-bit.service.d") && strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "ExecStopPost=-/bin/sh /etc/fluent-bit/sync-tmpfs-db.sh")
-    error_message = "startup-script に fluent-bit の systemd ドロップインおよび ExecStopPost 書き戻し設定が含まれていません"
-  }
 }
 
 run "verify_minecraft01_compute_and_disk_config" {
@@ -167,7 +157,7 @@ run "verify_minecraft01_compute_and_disk_config" {
   }
 
   assert {
-    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e TICK_DISTANCE=10")
-    error_message = "startup-script に TICK_DISTANCE=10 が設定されていません"
+    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e TICK_DISTANCE=12")
+    error_message = "startup-script に TICK_DISTANCE=12 が設定されていません"
   }
 }

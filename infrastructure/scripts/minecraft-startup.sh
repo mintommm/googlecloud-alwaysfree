@@ -6,75 +6,8 @@ set -euo pipefail
 /sbin/iptables -C INPUT -p udp --dport 19132 -j ACCEPT 2>/dev/null || /sbin/iptables -I INPUT 1 -p udp --dport 19132 -j ACCEPT
 /sbin/iptables -C INPUT -p udp --dport 19140:19155 -j ACCEPT 2>/dev/null || /sbin/iptables -I INPUT 1 -p udp --dport 19140:19155 -j ACCEPT
 
-# Mitigate Fluent Bit in_systemd bug (fluent/fluent-bit#12778) that rewrites
-# non-WAL SQLite cursor DBs with synchronous=FULL every 1s even when idle.
-# Move only the 4 in_systemd cursor DBs to tmpfs (/run) and atomically sync back
-# on clean service stop, leaving containers.log.db (in_tail WAL) on disk.
-configure_fluent_bit_tmpfs_db() {
-    local FB_CONF="/etc/fluent-bit/fluent-bit.conf"
-    local FB_BAK="/etc/fluent-bit/fluent-bit.conf.orig"
-    local SYNC_SCRIPT="/etc/fluent-bit/sync-tmpfs-db.sh"
-    local DROPIN_DIR="/etc/systemd/system/fluent-bit.service.d"
-    local DROPIN_FILE="$DROPIN_DIR/tmpfs-db.conf"
-    local DISK_DB_DIR="/var/log/google-fluentbit"
-    local TMPFS_DB_DIR="/run/google-fluentbit"
-    local DB_FILES="docker.log.db system.log.db audit.log.db journal.db"
-
-    # Skip if logging is inactive or already configured (e.g. world switch re-run without reboot).
-    if [ ! -f "$FB_CONF" ] || grep -q "$TMPFS_DB_DIR/" "$FB_CONF" || ! systemctl is-active --quiet fluent-bit.service; then
-        journalctl --vacuum-size=64M --vacuum-time=7d || true
-        return 0
-    fi
-
-    cp -f "$FB_CONF" "$FB_BAK" || return 0
-    if ! systemctl stop fluent-bit.service; then
-        rm -f "$FB_BAK"
-        return 0
-    fi
-
-    # Vacuum archived journals while fluent-bit is stopped so old mmap references are released immediately.
-    journalctl --vacuum-size=64M --vacuum-time=7d || true
-
-    mkdir -p "$TMPFS_DB_DIR" "$DISK_DB_DIR" "$DROPIN_DIR"
-    for f in $DB_FILES; do
-        [ -f "$DISK_DB_DIR/$f" ] && cp -a "$DISK_DB_DIR/$f" "$TMPFS_DB_DIR/$f" || true
-    done
-
-    # Rewrite only the 4 in_systemd cursor DB paths; leave containers.log.db (in_tail WAL) on disk.
-    sed -i -E \
-        's#^([[:space:]]*DB[[:space:]]+)/var/log/google-fluentbit/(docker\.log\.db|system\.log\.db|audit\.log\.db|journal\.db)([[:space:]]*)$#\1/run/google-fluentbit/\2\3#' \
-        "$FB_CONF"
-
-    cat <<'EOF' > "$SYNC_SCRIPT"
-#!/bin/sh
-set -eu
-mkdir -p /var/log/google-fluentbit
-for f in docker.log.db system.log.db audit.log.db journal.db; do
-    if [ -f "/run/google-fluentbit/$f" ]; then
-        cp -f "/run/google-fluentbit/$f" "/var/log/google-fluentbit/$f.tmp"
-        mv -f "/var/log/google-fluentbit/$f.tmp" "/var/log/google-fluentbit/$f"
-    fi
-done
-EOF
-
-    cat <<'EOF' > "$DROPIN_FILE"
-[Service]
-ExecStartPre=/bin/mkdir -p /run/google-fluentbit
-ExecStopPost=-/bin/sh /etc/fluent-bit/sync-tmpfs-db.sh
-EOF
-
-    systemctl daemon-reload
-    if ! (grep -q "$TMPFS_DB_DIR/" "$FB_CONF" && systemctl start fluent-bit.service && sleep 1 && systemctl is-active --quiet fluent-bit.service); then
-        echo "Warning: fluent-bit tmpfs DB setup failed; rolling back to stock config." >&2
-        cp -f "$FB_BAK" "$FB_CONF"
-        rm -f "$DROPIN_FILE" "$SYNC_SCRIPT"
-        systemctl daemon-reload
-        systemctl restart fluent-bit.service || true
-    fi
-    rm -f "$FB_BAK"
-}
-
-configure_fluent_bit_tmpfs_db || true
+# Keep local systemd journal bounded on the 10 GB boot disk.
+journalctl --vacuum-size=64M --vacuum-time=7d || true
 
 mkdir -p /var/minecraft/staging
 chmod 777 /var/minecraft/staging
@@ -143,5 +76,5 @@ docker run -d -i \
     -e ALLOW_LIST_USERS="${allow_list_users}" \
     -e LEVEL_NAME="$ACTIVE_WORLD" \
     -e LEVEL_SEED="$ACTIVE_SEED" \
-    -e TICK_DISTANCE=10 \
+    -e TICK_DISTANCE=12 \
     itzg/minecraft-bedrock-server:latest
