@@ -351,16 +351,111 @@ func TestFetchGCEInstanceStatusAndIPMock(t *testing.T) {
 func TestTriggerEmptyServerTimer(t *testing.T) {
 	PlayersMutex.Lock()
 	CurrentPlayers = 0
-	isTimerActive = false
+	cancelEmptyServerTimerLocked()
 	triggerEmptyServerTimerLocked(nil)
 	activeAfterZeroSync := isTimerActive
-	// Reset timer state so background sleep goroutine becomes a no-op.
-	isTimerActive = false
+	// Cancel timer cleanly so background goroutine exits immediately.
+	cancelEmptyServerTimerLocked()
 	PlayersMutex.Unlock()
 
 	if !activeAfterZeroSync {
 		t.Errorf("expected isTimerActive to be true when CurrentPlayers == 0")
 	}
+}
+
+func TestAutoStopTimerCancellationAndGuards(t *testing.T) {
+	t.Run("ManualStopCancelsPendingTimer", func(t *testing.T) {
+		origTimeout := emptyServerTimeout
+		emptyServerTimeout = 50 * time.Millisecond
+		t.Cleanup(func() {
+			emptyServerTimeout = origTimeout
+			cancelEmptyServerTimer()
+		})
+
+		PlayersMutex.Lock()
+		CurrentPlayers = 0
+		cancelEmptyServerTimerLocked()
+		triggerEmptyServerTimerLocked(nil)
+		startTime := emptyStartTime
+		PlayersMutex.Unlock()
+
+		cancelEmptyServerTimer()
+		time.Sleep(100 * time.Millisecond)
+
+		PlayersMutex.Lock()
+		stillActive := isTimerActive
+		PlayersMutex.Unlock()
+		if stillActive {
+			t.Errorf("expected isTimerActive to be false after cancelEmptyServerTimer")
+		}
+
+		called := false
+		pm := newPanelManager("chan-1")
+		pm.UpdateState(func(st *PanelState) { st.Phase = PhaseRunning })
+		if ran := runAutoStopIfDue(startTime, nil, pm, func() bool { return true }, func() { called = true }); ran || called {
+			t.Errorf("expected canceled timer not to run auto-stop: ran=%v called=%v", ran, called)
+		}
+	})
+
+	t.Run("SkippedWhenPanelAlreadyStopped", func(t *testing.T) {
+		t.Cleanup(cancelEmptyServerTimer)
+		PlayersMutex.Lock()
+		CurrentPlayers = 0
+		isTimerActive = true
+		emptyStartTime = time.Now()
+		startTime := emptyStartTime
+		PlayersMutex.Unlock()
+
+		pm := newPanelManager("chan-1")
+		pm.UpdateState(func(st *PanelState) { st.Phase = PhaseStopped })
+
+		called := false
+		if ran := runAutoStopIfDue(startTime, nil, pm, func() bool { return true }, func() { called = true }); ran || called {
+			t.Errorf("expected auto-stop to skip when panel is stopped: ran=%v called=%v", ran, called)
+		}
+	})
+
+	t.Run("SkippedWhenInstanceAlreadyStoppedExternally", func(t *testing.T) {
+		t.Cleanup(cancelEmptyServerTimer)
+		PlayersMutex.Lock()
+		CurrentPlayers = 0
+		isTimerActive = true
+		emptyStartTime = time.Now()
+		startTime := emptyStartTime
+		PlayersMutex.Unlock()
+
+		pm := newPanelManager("chan-1")
+		pm.UpdateState(func(st *PanelState) { st.Phase = PhaseRunning; st.ServerIP = "34.84.12.173" })
+
+		called := false
+		if ran := runAutoStopIfDue(startTime, nil, pm, func() bool { return false }, func() { called = true }); ran || called {
+			t.Errorf("expected auto-stop to skip when instance is stopped: ran=%v called=%v", ran, called)
+		}
+		if st := pm.GetState(); st.Phase != PhaseStopped || st.ServerIP != "" {
+			t.Errorf("expected panel to heal to PhaseStopped without IP, got %+v", st)
+		}
+	})
+
+	t.Run("ExecutesWhenRunningAndDue", func(t *testing.T) {
+		t.Cleanup(cancelEmptyServerTimer)
+		PlayersMutex.Lock()
+		CurrentPlayers = 0
+		isTimerActive = true
+		emptyStartTime = time.Now()
+		startTime := emptyStartTime
+		PlayersMutex.Unlock()
+
+		pm := newPanelManager("chan-1")
+		pm.UpdateState(func(st *PanelState) { st.Phase = PhaseRunning; st.ServerIP = "34.84.12.173" })
+
+		calls := 0
+		if ran := runAutoStopIfDue(startTime, nil, pm, func() bool { return true }, func() { calls++ }); !ran || calls != 1 {
+			t.Errorf("expected auto-stop to run once: ran=%v calls=%d", ran, calls)
+		}
+		if st := pm.GetState(); st.Phase != PhaseStopped || st.ServerIP != "" {
+			t.Errorf("expected panel to transition to PhaseStopped without IP, got %+v", st)
+		}
+	})
 }
 
 func TestParseServerPropertiesLevelName(t *testing.T) {

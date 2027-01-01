@@ -169,6 +169,7 @@ func manageStreamLifecycle(dg *discordgo.Session) {
 				}
 			} else {
 				if globalPanelManager != nil && !globalPanelManager.IsBusy() && globalPanelManager.GetState().Phase == PhaseRunning {
+					cancelEmptyServerTimer()
 					globalPanelManager.UpdateState(func(st *PanelState) {
 						if isBusyPhase(st.Phase) || st.Phase != PhaseRunning {
 							return
@@ -253,48 +254,106 @@ func startLogStreamProcess(ctx context.Context, dg *discordgo.Session) error {
 }
 
 // Caller must hold PlayersMutex.
+func cancelEmptyServerTimerLocked() {
+	if emptyTimerCancel != nil {
+		close(emptyTimerCancel)
+		emptyTimerCancel = nil
+	}
+	isTimerActive = false
+}
+
+func cancelEmptyServerTimer() {
+	PlayersMutex.Lock()
+	cancelEmptyServerTimerLocked()
+	CurrentPlayers = 0
+	PlayersMutex.Unlock()
+}
+
+// runAutoStopIfDue verifies that the timer is still active, the panel is in
+// PhaseRunning (atomically acquiring the stop lock), and the GCE instance is
+// still running before announcing and executing auto-stop.
+func runAutoStopIfDue(startTime time.Time, dg *discordgo.Session, pm *PanelManager, isRunning func() bool, onStop func()) bool {
+	PlayersMutex.Lock()
+	if !(isTimerActive && emptyStartTime.Equal(startTime)) {
+		PlayersMutex.Unlock()
+		return false
+	}
+	cancelEmptyServerTimerLocked()
+	PlayersMutex.Unlock()
+
+	logger := componentLogger("gce")
+	if pm != nil {
+		ok, currentPhase, busyOp := pm.TryBeginOperationFrom(PhaseRunning, PhaseStopping, "自動停止", "自動停止タイマー", "バックアップして停止しています...")
+		if !ok {
+			if busyOp != "" {
+				logger.Info("skipping auto-stop because another operation is in progress", "busy_op", busyOp)
+			} else {
+				logger.Info("skipping auto-stop because server is not running", "phase", string(currentPhase))
+			}
+			return false
+		}
+	}
+
+	if isRunning != nil && !isRunning() {
+		logger.Info("skipping auto-stop because GCE instance is already stopped")
+		if pm != nil {
+			pm.FinishOperation(func(st *PanelState) {
+				st.Phase = PhaseStopped
+				st.OnlinePlayers = 0
+				st.ServerIP = ""
+				st.AutoStopAt = nil
+			})
+			pm.SyncPanel(dg, false)
+		}
+		return false
+	}
+
+	if dg != nil && NotificationChannel != "" {
+		_, _ = dg.ChannelMessageSend(NotificationChannel, formatAutoStopStartMessage())
+	}
+	if pm != nil {
+		pm.SyncPanel(dg, false)
+	}
+
+	if onStop != nil {
+		onStop()
+	}
+
+	if pm != nil {
+		pm.FinishOperation(func(st *PanelState) {
+			st.Phase = PhaseStopped
+			st.OnlinePlayers = 0
+			st.ServerIP = ""
+			st.AutoStopAt = nil
+		})
+		pm.SyncPanel(dg, true)
+	}
+	return true
+}
+
+// Caller must hold PlayersMutex.
 func triggerEmptyServerTimerLocked(dg *discordgo.Session) {
 	if CurrentPlayers == 0 && !isTimerActive {
+		cancelCh := make(chan struct{})
+		emptyTimerCancel = cancelCh
 		isTimerActive = true
 		emptyStartTime = time.Now()
 		startTime := emptyStartTime
+		timeout := emptyServerTimeout
 
 		go func() {
-			time.Sleep(10 * time.Minute)
-			PlayersMutex.Lock()
-			if !(isTimerActive && emptyStartTime.Equal(startTime)) {
-				PlayersMutex.Unlock()
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+
+			select {
+			case <-cancelCh:
 				return
-			}
-			isTimerActive = false
-			PlayersMutex.Unlock()
-
-			if globalPanelManager != nil {
-				ok, busyOp := globalPanelManager.TryBeginOperation(PhaseStopping, "自動停止", "自動停止タイマー", "バックアップして停止しています...")
-				if !ok {
-					componentLogger("gce").Info("skipping auto-stop because another operation is in progress", "busy_op", busyOp)
-					return
-				}
+			case <-timer.C:
 			}
 
-			if dg != nil && NotificationChannel != "" {
-				_, _ = dg.ChannelMessageSend(NotificationChannel, formatAutoStopStartMessage())
-			}
-			if globalPanelManager != nil {
-				globalPanelManager.SyncPanel(dg, false)
-			}
-
-			executeOfflineBackupSequence(dg)
-
-			if globalPanelManager != nil {
-				globalPanelManager.FinishOperation(func(st *PanelState) {
-					st.Phase = PhaseStopped
-					st.OnlinePlayers = 0
-					st.ServerIP = ""
-					st.AutoStopAt = nil
-				})
-				globalPanelManager.SyncPanel(dg, true)
-			}
+			runAutoStopIfDue(startTime, dg, globalPanelManager, isGCEInstanceRunning, func() {
+				executeOfflineBackupSequence(dg)
+			})
 		}()
 	}
 }
@@ -308,7 +367,7 @@ func handleLogLineEvents(dg *discordgo.Session, line string) {
 		player := matches[1]
 		PlayersMutex.Lock()
 		CurrentPlayers++
-		isTimerActive = false
+		cancelEmptyServerTimerLocked()
 		count := CurrentPlayers
 		PlayersMutex.Unlock()
 		if dg != nil {
@@ -489,6 +548,7 @@ func executeOnlineBackupFlow() (string, error) {
 }
 
 func executeOfflineBackupSequence(dg *discordgo.Session) {
+	cancelEmptyServerTimer()
 	worldID := resolveBackupTargetWorldID()
 	backupLogger := componentLogger("backup")
 	gceLogger := componentLogger("gce")
@@ -523,6 +583,7 @@ func executeOfflineBackupSequence(dg *discordgo.Session) {
 // so players cannot enter an unconfigured world. On startup failures,
 // stopInstance should be true to also stop the GCE instance.
 func executeFailClosedShutdown(stopInstance bool) {
+	cancelEmptyServerTimer()
 	logger := componentLogger("gce")
 	logger.Error("initiating fail-closed shutdown", "stop_instance", stopInstance)
 
@@ -616,7 +677,7 @@ func syncOnlinePlayersDirect(dg *discordgo.Session) {
 			CurrentPlayers = count
 			var autoStopPtr *time.Time
 			if count > 0 {
-				isTimerActive = false
+				cancelEmptyServerTimerLocked()
 			} else {
 				triggerEmptyServerTimerLocked(dg)
 				if isTimerActive {

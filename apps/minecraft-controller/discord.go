@@ -193,6 +193,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 
 			worldLabel, worldShort := resolveWorldLabels(resolvedWorld)
 			if err != nil {
+				cancelEmptyServerTimer()
 				globalPanelManager.FinishOperation(func(st *PanelState) {
 					st.Phase = PhaseStopped
 					st.WorldLabel = worldLabel
@@ -206,6 +207,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 				return
 			}
 
+			cancelEmptyServerTimer()
 			globalPanelManager.FinishOperation(func(st *PanelState) {
 				st.Phase = PhaseRunning
 				st.WorldLabel = worldLabel
@@ -229,6 +231,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			}
 			return
 		}
+		cancelEmptyServerTimer()
 		respondEphemeral(s, i, "🛑 バックアップを取ってサーバーを停止しています...")
 		go func() {
 			globalPanelManager.SyncPanel(s, false)

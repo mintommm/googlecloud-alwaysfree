@@ -27,16 +27,18 @@ var (
 )
 
 var (
-	CurrentPlayers = 0
-	PlayersMutex   sync.Mutex
-	isTimerActive  = false
-	emptyStartTime time.Time
-	streamCancel   context.CancelFunc
-	streamMu       sync.Mutex
-	tickerCancel   context.CancelFunc
-	tickerMu       sync.Mutex
-	gitOpsMu       sync.Mutex
-	jstLocation    *time.Location
+	CurrentPlayers     = 0
+	PlayersMutex       sync.Mutex
+	isTimerActive      = false
+	emptyStartTime     time.Time
+	emptyTimerCancel   chan struct{}
+	emptyServerTimeout = 10 * time.Minute
+	streamCancel       context.CancelFunc
+	streamMu           sync.Mutex
+	tickerCancel       context.CancelFunc
+	tickerMu           sync.Mutex
+	gitOpsMu           sync.Mutex
+	jstLocation        *time.Location
 )
 
 var (
