@@ -106,3 +106,17 @@ run "verify_minecraft_bedrock_network_config" {
     error_message = "startup-script に最新 itzg/minecraft-bedrock-server:latest イメージの docker pull が含まれていません"
   }
 }
+
+run "verify_minecraft01_cloud_logging" {
+  command = plan
+
+  assert {
+    condition     = google_compute_instance.minecraft01.metadata["google-logging-enabled"] == "true"
+    error_message = "minecraft01 の google-logging-enabled が true に設定されていません"
+  }
+
+  assert {
+    condition     = !contains(keys(google_compute_instance.minecraft01.metadata), "google-monitoring-enabled")
+    error_message = "コスト保護のため minecraft01 で google-monitoring-enabled を有効にしてはいけません"
+  }
+}
