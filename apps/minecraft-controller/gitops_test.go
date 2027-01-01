@@ -163,86 +163,6 @@ func TestApplyWorldRulesWithRetry(t *testing.T) {
 	})
 }
 
-func TestStartupSequenceOrderAndFailClosed(t *testing.T) {
-	t.Run("Success_RulesVerifiedBeforeDNSUpdate", func(t *testing.T) {
-		var events []string
-		world, ip, propagated, err := runStartupSequence(context.Background(), startupSteps{
-			startInstance: func(context.Context) error {
-				events = append(events, "start")
-				return nil
-			},
-			getIP: func() (string, error) {
-				events = append(events, "get_ip")
-				return "34.84.126.40", nil
-			},
-			applyRules: func() (*ResolvedWorldConfig, error) {
-				events = append(events, "apply_rules")
-				return &ResolvedWorldConfig{ID: "kiseki"}, nil
-			},
-			updateDNS: func(targetIP string) error {
-				events = append(events, "update_dns:"+targetIP)
-				return nil
-			},
-			waitDNS: func(targetIP string) bool {
-				events = append(events, "wait_dns:"+targetIP)
-				return true
-			},
-			failClosedShutdown: func() {
-				events = append(events, "fail_closed_shutdown")
-			},
-		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if world.ID != "kiseki" || ip != "34.84.126.40" || !propagated {
-			t.Errorf("unexpected result: world=%+v ip=%q propagated=%v", world, ip, propagated)
-		}
-		want := "start,get_ip,apply_rules,update_dns:34.84.126.40,wait_dns:34.84.126.40"
-		if got := strings.Join(events, ","); got != want {
-			t.Errorf("events = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("Failure_SkipsDNSAndTriggersFailClosedShutdown", func(t *testing.T) {
-		var events []string
-		_, _, propagated, err := runStartupSequence(context.Background(), startupSteps{
-			startInstance: func(context.Context) error {
-				events = append(events, "start")
-				return nil
-			},
-			getIP: func() (string, error) {
-				events = append(events, "get_ip")
-				return "34.84.126.40", nil
-			},
-			applyRules: func() (*ResolvedWorldConfig, error) {
-				events = append(events, "apply_rules_failed")
-				return &ResolvedWorldConfig{ID: "kiseki"}, errors.New("rule mismatch")
-			},
-			updateDNS: func(string) error {
-				events = append(events, "update_dns")
-				return nil
-			},
-			waitDNS: func(string) bool {
-				events = append(events, "wait_dns")
-				return true
-			},
-			failClosedShutdown: func() {
-				events = append(events, "fail_closed_shutdown")
-			},
-		})
-		if err == nil {
-			t.Fatal("expected error when applyRules fails, got nil")
-		}
-		if propagated {
-			t.Error("expected propagated=false on failure")
-		}
-		want := "start,get_ip,apply_rules_failed,fail_closed_shutdown"
-		if got := strings.Join(events, ","); got != want {
-			t.Errorf("events = %q, want %q", got, want)
-		}
-	})
-}
-
 func TestTruncateForLog(t *testing.T) {
 	if got := truncateForLog("  hello world  ", 20); got != "hello world" {
 		t.Errorf("got %q, want %q", got, "hello world")
@@ -255,33 +175,5 @@ func TestTruncateForLog(t *testing.T) {
 	}
 	if got := truncateForLog("hello", 0); got != "" {
 		t.Errorf("maxLen=0 should return empty string, got %q", got)
-	}
-}
-
-func TestShouldSwitchWorld(t *testing.T) {
-	tests := []struct {
-		name      string
-		current   string
-		target    string
-		lookupErr error
-		want      bool
-		wantErr   bool
-	}{
-		{name: "SameWorld", current: "kiseki", target: "kiseki", want: false},
-		{name: "DifferentWorld", current: "lobby", target: "kiseki", want: true},
-		{name: "EmptyServerProperties", current: "", target: "kiseki", want: true},
-		{name: "LookupErrorPropagates", current: "", target: "kiseki", lookupErr: errors.New("ssh refused"), want: false, wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := shouldSwitchWorld(tt.current, tt.target, tt.lookupErr)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("err = %v, wantErr = %v", err, tt.wantErr)
-			}
-			if got != tt.want {
-				t.Errorf("got %v, want %v", got, tt.want)
-			}
-		})
 	}
 }

@@ -458,8 +458,6 @@ EOF`, trimmedWorld, projectID)
 	return script, nil
 }
 
-// Batch commands into a single SSH execution with 0.3s pacing to avoid per-command SSH handshake overhead and console stdin pipe contention.
-
 func executeOnlineBackupFlow() (string, error) {
 	worldID := resolveBackupTargetWorldID()
 	backupScript, err := buildWorldBackupScript(GCPProjectID, worldID)

@@ -431,15 +431,20 @@ func TestBuildWorldSwitchScript(t *testing.T) {
 
 func TestBuildBatchCommandAndBackupScripts(t *testing.T) {
 	cmds := []string{"difficulty peaceful", "gamerule keepinventory true"}
-	batchScript := buildBatchSendCommandScript(cmds)
+	batchScript := buildApplyAndVerifyRulesScript(cmds)
 	if !strings.HasPrefix(batchScript, "set -e\n") {
 		t.Errorf("batchScript should start with 'set -e', got: %s", batchScript)
 	}
-	if !strings.Contains(batchScript, "sleep 0.3") {
-		t.Errorf("batchScript should contain 'sleep 0.3', got: %s", batchScript)
-	}
-	if !strings.Contains(batchScript, `sudo docker exec minecraft-bedrock send-command "difficulty peaceful"`) {
-		t.Errorf("batchScript missing first command: %s", batchScript)
+	for _, want := range []string{
+		"START_LINE=",
+		"sleep 0.3",
+		`sudo docker exec minecraft-bedrock send-command "difficulty peaceful"`,
+		"sleep 1.5",
+		"tail -n",
+	} {
+		if !strings.Contains(batchScript, want) {
+			t.Errorf("batchScript missing %q: %s", want, batchScript)
+		}
 	}
 
 	backupScript, err := buildWorldBackupScript("test-proj", "kiseki")

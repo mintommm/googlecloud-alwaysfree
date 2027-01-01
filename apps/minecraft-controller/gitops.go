@@ -56,17 +56,11 @@ func (w *ResolvedWorldConfig) DisplayLabel() string {
 	if w == nil {
 		return "kiseki"
 	}
-	var parts []string
-	if strings.TrimSpace(w.Emoji) != "" {
-		parts = append(parts, strings.TrimSpace(w.Emoji))
-	}
-	if strings.TrimSpace(w.Name) != "" {
-		parts = append(parts, strings.TrimSpace(w.Name))
-	}
-	if len(parts) == 0 {
+	short := w.ShortLabel()
+	if short == w.ID {
 		return w.ID
 	}
-	return fmt.Sprintf("%s (`%s`)", strings.Join(parts, " "), w.ID)
+	return fmt.Sprintf("%s (`%s`)", short, w.ID)
 }
 
 func (w *ResolvedWorldConfig) ShortLabel() string {
@@ -223,19 +217,6 @@ func loadResolvedWorld() (*ResolvedWorldConfig, error) {
 		return nil, err
 	}
 	return resolveWorldConfig(yamlBytes)
-}
-
-// Batch commands into a single SSH execution with 0.3s pacing to avoid per-command SSH handshake overhead and console stdin pipe contention.
-func buildBatchSendCommandScript(cmds []string) string {
-	var lines []string
-	lines = append(lines, "set -e")
-	for idx, cmdStr := range cmds {
-		if idx > 0 {
-			lines = append(lines, "sleep 0.3")
-		}
-		lines = append(lines, fmt.Sprintf("sudo docker exec minecraft-bedrock send-command %q", cmdStr))
-	}
-	return strings.Join(lines, "\n")
 }
 
 // buildApplyAndVerifyRulesScript records the current container log line count,
@@ -445,23 +426,12 @@ sudo google_metadata_script_runner startup`, world.ID, world.Seed)
 	return script, nil
 }
 
-func shouldSwitchWorld(currentWorldID, targetWorldID string, lookupErr error) (bool, error) {
-	if lookupErr != nil {
-		return false, fmt.Errorf("現在のワールド確認に失敗しました: %w", lookupErr)
-	}
-	if currentWorldID == targetWorldID {
-		return false, nil
-	}
-	return true, nil
-}
-
 func switchWorldIfNeeded(world *ResolvedWorldConfig, beforeSwitch func(prevWorldID string) error) (string, error) {
 	currentWorldID, lookupErr := getServerPropertiesWorldIDWithErr()
-	needSwitch, err := shouldSwitchWorld(currentWorldID, world.ID, lookupErr)
-	if err != nil {
-		return "", err
+	if lookupErr != nil {
+		return "", fmt.Errorf("現在のワールド確認に失敗しました: %w", lookupErr)
 	}
-	if !needSwitch {
+	if currentWorldID == world.ID {
 		return "", nil
 	}
 	if beforeSwitch != nil {
@@ -518,9 +488,7 @@ func startWebhookServer() {
 
 		go func() {
 			componentLogger("webhook").Info("config repository webhook received; starting hot reload")
-			_, _, _ = applyGitOpsChangesWithOptions(gitOpsApplyOptions{
-				failClosedOnSwitch: true,
-			})
+			_, _ = applyGitOpsChanges(false)
 		}()
 
 		w.WriteHeader(http.StatusOK)
@@ -548,22 +516,7 @@ func verifyHMACSignature(body []byte, signature, secret string) bool {
 	return hmac.Equal([]byte(signature), []byte(expectedSig))
 }
 
-type gitOpsApplyOptions struct {
-	suppressSuccessNotify bool
-	suppressErrorNotify   bool
-	failClosedOnSwitch    bool
-	isStartup             bool
-	onRetry               func(attempt, maxAttempts int, err error)
-}
-
-func applyGitOpsChanges() (*ResolvedWorldConfig, error) {
-	resolved, _, err := applyGitOpsChangesWithOptions(gitOpsApplyOptions{
-		failClosedOnSwitch: true,
-	})
-	return resolved, err
-}
-
-func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfig, bool, error) {
+func applyGitOpsChanges(isStartup bool) (*ResolvedWorldConfig, error) {
 	gitOpsMu.Lock()
 	defer gitOpsMu.Unlock()
 
@@ -576,24 +529,24 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 	yamlBytes, err := os.ReadFile(repoDir + "/worlds.yaml")
 	if err != nil {
 		componentLogger("gitops").Error("failed to read worlds.yaml", "err", err)
-		if !opts.suppressErrorNotify {
+		if !isStartup {
 			notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の読み取りに失敗しました: %v", err))
 		}
-		return nil, false, err
+		return nil, err
 	}
 
 	resolvedWorld, err := resolveWorldConfig(yamlBytes)
 	if err != nil {
 		componentLogger("gitops").Error("world config validation failed", "err", err)
-		if !opts.suppressErrorNotify {
+		if !isStartup {
 			notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の事前検証に失敗したため、設定の反映をスキップしました。\n**詳細**: %v", err))
 		}
-		return nil, false, err
+		return nil, err
 	}
 
 	if !isGCEInstanceRunning() {
 		componentLogger("gitops").Info("skipping rule application because instance is stopped", "world", resolvedWorld.ID)
-		if !opts.isStartup {
+		if !isStartup {
 			notifyGitOpsInfo(formatSettingsDeferredMessage(resolvedWorld.ShortLabel()))
 			if globalPanelManager != nil && !globalPanelManager.IsBusy() {
 				globalPanelManager.UpdateState(func(st *PanelState) {
@@ -602,10 +555,10 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 				globalPanelManager.SyncPanel(globalDiscordSession, false)
 			}
 		}
-		return resolvedWorld, false, nil
+		return resolvedWorld, nil
 	}
 
-	if opts.isStartup {
+	if isStartup {
 		// Wait for SSH and google-startup-scripts.service to finish initial boot before checking server.properties
 		// so a transient SSH failure does not trigger a spurious world switch / second startup script run.
 		bootCtx, bootCancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -613,42 +566,38 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 		bootCancel()
 		if err != nil {
 			componentLogger("gitops").Error("initial bedrock server boot wait failed", "world", resolvedWorld.ID, "err", err)
-			return resolvedWorld, false, err
+			return resolvedWorld, err
 		}
 	}
 
 	acquiredSwitchOp := false
-	switchFailedClosed := false
-	var switchResultErr error
+	var switchFinalPhase ServerPhase
 	defer func() {
 		if !acquiredSwitchOp || globalPanelManager == nil {
 			return
 		}
-		if switchFailedClosed {
+		switch switchFinalPhase {
+		case PhaseStopped:
 			globalPanelManager.FinishOperation(func(st *PanelState) {
 				st.setStopped()
 				st.setWorld(resolvedWorld)
 			})
-			globalPanelManager.SyncPanel(globalDiscordSession, true)
-			return
-		}
-		if switchResultErr == nil {
+		case PhaseRunning:
 			globalPanelManager.FinishOperation(func(st *PanelState) {
 				st.Phase = PhaseRunning
 				st.setWorld(resolvedWorld)
 			})
-			globalPanelManager.SyncPanel(globalDiscordSession, true)
-			return
+		default:
+			globalPanelManager.FinishOperation(func(st *PanelState) {
+				st.Phase = PhaseRunning
+			})
+			refreshPanelStateFromLive(globalDiscordSession)
 		}
-		globalPanelManager.FinishOperation(func(st *PanelState) {
-			st.Phase = PhaseRunning
-		})
-		refreshPanelStateFromLive(globalDiscordSession)
 		globalPanelManager.SyncPanel(globalDiscordSession, true)
 	}()
 
 	var beforeSwitch func(prevWorldID string) error
-	if !opts.isStartup && globalPanelManager != nil {
+	if !isStartup && globalPanelManager != nil {
 		beforeSwitch = func(prevWorldID string) error {
 			detail := fmt.Sprintf("`%s` → %s へ切り替えています...", prevWorldID, resolvedWorld.ShortLabel())
 			ok, _, busyOp := globalPanelManager.TryBeginOperation("", PhaseSwitching, "ワールド切替", "設定リポジトリ更新", detail)
@@ -663,12 +612,11 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 
 	previousWorldID, err := switchWorldIfNeeded(resolvedWorld, beforeSwitch)
 	if err != nil {
-		switchResultErr = err
 		componentLogger("gitops").Error("world switch failed", "world", resolvedWorld.ID, "err", err)
-		if !opts.suppressErrorNotify {
+		if !isStartup {
 			notifyGitOpsError(fmt.Sprintf("ワールド %s への切り替えに失敗しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
 		}
-		return resolvedWorld, false, err
+		return resolvedWorld, err
 	}
 	switched := previousWorldID != ""
 	if switched {
@@ -679,24 +627,21 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 	readyCtx, readyCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer readyCancel()
 	if err := waitForBedrockServerReady(readyCtx, 3*time.Second, resolvedWorld.ID); err != nil {
-		switchResultErr = err
 		componentLogger("gitops").Error("bedrock server readiness wait failed", "world", resolvedWorld.ID, "err", err)
-		if switched && opts.failClosedOnSwitch && !opts.isStartup {
-			switchFailedClosed = true
+		if switched && !isStartup {
+			switchFinalPhase = PhaseStopped
 			executeFailClosedShutdown(false)
-			if !opts.suppressErrorNotify {
-				notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生したため、安全のためサーバーを自動停止しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
-			}
-			return resolvedWorld, switched, err
+			notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生したため、安全のためサーバーを自動停止しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
+			return resolvedWorld, err
 		}
-		if !opts.suppressErrorNotify {
+		if !isStartup {
 			notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
 		}
-		return resolvedWorld, switched, err
+		return resolvedWorld, err
 	}
 
-	onRetry := opts.onRetry
-	if onRetry == nil && acquiredSwitchOp && globalPanelManager != nil {
+	var onRetry func(attempt, maxAttempts int, err error)
+	if (isStartup || acquiredSwitchOp) && globalPanelManager != nil {
 		onRetry = func(attempt, maxAttempts int, _ error) {
 			globalPanelManager.UpdateState(func(st *PanelState) {
 				st.StatusDetail = fmt.Sprintf("ワールド設定を再適用中 (%d/%d)...", attempt, maxAttempts)
@@ -718,79 +663,34 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 		onRetry,
 	)
 	if err != nil {
-		switchResultErr = err
 		componentLogger("gitops").Error("world rule application failed after retries",
 			"world", resolvedWorld.ID,
 			"switched", switched,
-			"is_startup", opts.isStartup,
+			"is_startup", isStartup,
 			"err", err,
 		)
-		if opts.isStartup {
+		if isStartup {
 			// Startup handler performs full fail-closed shutdown (container + GCE instance).
-			return resolvedWorld, switched, err
+			return resolvedWorld, err
 		}
-		if switched && opts.failClosedOnSwitch {
-			switchFailedClosed = true
+		if switched {
+			switchFinalPhase = PhaseStopped
 			executeFailClosedShutdown(false)
-			if !opts.suppressErrorNotify {
-				notifyGitOpsError(fmt.Sprintf("ワールド %s の設定適用が3回連続で失敗したため、安全のためサーバーを自動停止しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
-			}
-			return resolvedWorld, switched, err
+			notifyGitOpsError(fmt.Sprintf("ワールド %s の設定適用が3回連続で失敗したため、安全のためサーバーを自動停止しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
+			return resolvedWorld, err
 		}
 		// In-place Hot Reload failure: warn players in-game and alert Discord without disconnecting active sessions.
 		_, _ = executeRemoteCommandWithTimeout(`sudo docker exec minecraft-bedrock send-command "say [WARNING] Failed to apply world rules. Please check Discord."`, 15*time.Second)
-		if !opts.suppressErrorNotify {
-			notifyGitOpsError(fmt.Sprintf("稼働中ワールド %s への設定適用が3回連続で失敗しました（プレイ中のため停止は行っていません）。ゲーム内に警告を送信しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
-		}
-		return resolvedWorld, switched, err
+		notifyGitOpsError(fmt.Sprintf("稼働中ワールド %s への設定適用が3回連続で失敗しました（プレイ中のため停止は行っていません）。ゲーム内に警告を送信しました。\n**詳細**: %v", resolvedWorld.DisplayLabel(), err))
+		return resolvedWorld, err
 	}
 
+	switchFinalPhase = PhaseRunning
 	componentLogger("gitops").Info("world rules applied", "world", resolvedWorld.ID, "world_name", resolvedWorld.Name)
-	if !opts.suppressSuccessNotify {
+	if !isStartup {
 		notifyGitOpsSuccess(resolvedWorld)
 	}
-	return resolvedWorld, switched, nil
-}
-
-type startupSteps struct {
-	startInstance      func(ctx context.Context) error
-	getIP              func() (string, error)
-	applyRules         func() (*ResolvedWorldConfig, error)
-	updateDNS          func(ip string) error
-	waitDNS            func(ip string) bool
-	failClosedShutdown func()
-}
-
-// runStartupSequence enforces fail-closed startup ordering: world rules are
-// applied and verified BEFORE updating DNS. If rule verification fails, DNS is
-// never updated and failClosedShutdown stops the server.
-func runStartupSequence(ctx context.Context, steps startupSteps) (*ResolvedWorldConfig, string, bool, error) {
-	if err := steps.startInstance(ctx); err != nil {
-		return nil, "", false, fmt.Errorf("instance start failed: %w", err)
-	}
-
-	ip, err := steps.getIP()
-	if err != nil {
-		if steps.failClosedShutdown != nil {
-			steps.failClosedShutdown()
-		}
-		return nil, "", false, fmt.Errorf("instance IP lookup failed: %w", err)
-	}
-
-	resolvedWorld, err := steps.applyRules()
-	if err != nil {
-		if steps.failClosedShutdown != nil {
-			steps.failClosedShutdown()
-		}
-		return resolvedWorld, ip, false, err
-	}
-
-	if err := steps.updateDNS(ip); err != nil {
-		componentLogger("dns").Error("failed to update minecraft DNS record", "record", "minecraft.krmtn.org", "ip", ip, "err", err)
-	}
-
-	propagated := steps.waitDNS(ip)
-	return resolvedWorld, ip, propagated, nil
+	return resolvedWorld, nil
 }
 
 func notifyGitOpsError(reason string) {
@@ -807,10 +707,6 @@ func notifyGitOpsInfo(message string) {
 
 func notifyGitOpsSuccess(world *ResolvedWorldConfig) {
 	if globalDiscordSession != nil && NotificationChannel != "" {
-		worldLabel := "kiseki"
-		if world != nil {
-			worldLabel = world.ShortLabel()
-		}
-		_, _ = globalDiscordSession.ChannelMessageSend(NotificationChannel, formatSettingsAppliedMessage(worldLabel))
+		_, _ = globalDiscordSession.ChannelMessageSend(NotificationChannel, formatSettingsAppliedMessage(world.ShortLabel()))
 	}
 }

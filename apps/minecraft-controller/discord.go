@@ -162,34 +162,25 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			startCtx, startCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer startCancel()
 
-			resolvedWorld, ip, propagated, err := runStartupSequence(startCtx, startupSteps{
-				startInstance: func(ctx context.Context) error {
-					return exec.CommandContext(ctx, "gcloud", "compute", "instances", "start", InstanceName, "--zone="+Zone, "--quiet").Run()
-				},
-				getIP: getMinecraftInstanceIP,
-				applyRules: func() (*ResolvedWorldConfig, error) {
-					w, _, applyErr := applyGitOpsChangesWithOptions(gitOpsApplyOptions{
-						suppressSuccessNotify: true,
-						suppressErrorNotify:   true,
-						failClosedOnSwitch:    true,
-						isStartup:             true,
-						onRetry: func(attempt, maxAttempts int, _ error) {
-							globalPanelManager.UpdateState(func(st *PanelState) {
-								st.StatusDetail = fmt.Sprintf("ワールド設定を再適用中 (%d/%d)...", attempt, maxAttempts)
-							})
-							globalPanelManager.SyncPanel(s, false)
-						},
-					})
-					return w, applyErr
-				},
-				updateDNS: updateMinecraftDNS,
-				waitDNS: func(targetIP string) bool {
-					return waitForDNSPropagation(targetIP, 30*time.Second)
-				},
-				failClosedShutdown: func() {
-					executeFailClosedShutdown(true)
-				},
-			})
+			var (
+				resolvedWorld *ResolvedWorldConfig
+				ip            string
+				propagated    bool
+				err           error
+			)
+			if err = exec.CommandContext(startCtx, "gcloud", "compute", "instances", "start", InstanceName, "--zone="+Zone, "--quiet").Run(); err != nil {
+				err = fmt.Errorf("instance start failed: %w", err)
+			} else if ip, err = getMinecraftInstanceIP(); err != nil {
+				executeFailClosedShutdown(true)
+				err = fmt.Errorf("instance IP lookup failed: %w", err)
+			} else if resolvedWorld, err = applyGitOpsChanges(true); err != nil {
+				executeFailClosedShutdown(true)
+			} else {
+				if dnsErr := updateMinecraftDNS(ip); dnsErr != nil {
+					componentLogger("dns").Error("failed to update minecraft DNS record", "record", "minecraft.krmtn.org", "ip", ip, "err", dnsErr)
+				}
+				propagated = waitForDNSPropagation(ip, 30*time.Second)
+			}
 
 			if resolvedWorld == nil {
 				resolvedWorld, _ = loadResolvedWorld()
