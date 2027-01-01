@@ -60,7 +60,7 @@ graph TD
   - 切断検知時は再接続を試行し、3回連続で失敗した場合はプロセスを終了して`systemd`（`Restart=always`）による自動再起動へ委譲する。また、シャットダウン時のスラッシュコマンド削除（`ApplicationCommandDelete`）は行わず、登録済みコマンド定義を維持する。
 - **Sticky Panel (`Minecraft Server`) ＆ Discordプレゼンス連動**:
   - チャンネルに最新1枚のパネルを自動維持。Bot起動時に通知チャンネルの直近30件から既存パネルを自動検出し、起動完了・停止完了・ワールド切替完了・エラー停止時および`/panel`実行時は旧パネルを削除して最下部に再掲、プレイヤー参加/退出・自動停止カウント開始・`🔄 更新` / `/status`押下時はインプレース編集でノイズを抑える。
-  - パネル上の4ボタン（`▶ 起動` / `⏹ 停止` / `💾 バックアップ` / `🔄 更新`）はサーバー状態に連動して有効/無効が切り替わり、排他操作ロック（`TryBeginOperation` / `TryBeginOperationFrom`）で多重実行を物理的に防止。操作受付・`/status`確認等はEphemeral応答を活用する。
+  - パネル上の4ボタン（`▶ 起動` / `⏹ 停止` / `💾 バックアップ` / `🔄 更新`）はサーバー状態に連動して有効/無効が切り替わり、排他操作ロック（`TryBeginOperation`）で多重実行を物理的に防止。操作受付・`/status`確認等はEphemeral応答を活用する。
   - 通常通知から内部インフラ用語（GCE / TERMINATED / GCS / `.tar.gz` / GitOps）や起動本文中の生IPアドレスを排除し、緊急用の生IPは**稼働中のみ**パネルフッターに小さく表示（`minecraft.krmtn.org:19132 | IP: <ip>`）。
   - Discordカスタムステータス（プレゼンス）も稼働状態・ワールド名・参加人数と自動連動させる。
 - **Cloud Logging無料枠永続化 ＆ `log/slog`統一（`/logs`廃止）**:
@@ -124,7 +124,8 @@ graph TD
   - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定・Cloud Logging有効化＆Monitoring無効化の検証（全6件）。
   - `moneyforwardme-to-bigquery_test.tftest.hcl`: BigQueryデータセット・テーブル・重複排除ビュー、Secret Manager、Cloud Runサービス、IAM最小権限、GCE `systemd timer`設定の検証（全5件）。
 - **CI 品質ゲート (`.github/workflows/ci.yml` ＆ デプロイ前検証)**:
-  - `push` / `pull_request` で Go（`go vet`・`go test -race`・Linux amd64 ビルド）、Python & Shell（`make test-moneyforwardme-to-bigquery`）、Terraform（`1.11.4`: `fmt -check`・`validate`・`test`）を並列実行し、`deploy-minecraft.yml` / `deploy-infra.yml` 側でもデプロイ前に検証を実行する。
+  - `pull_request` / `workflow_dispatch` で Go（`go vet`・`go test -race`・Linux amd64 ビルド）、Python & Shell（`make test-moneyforwardme-to-bigquery`）、Terraform（`1.11.4`: `fmt -check`・`validate`・`test`）の全3スイートを実行。
+  - `main` への `push` 時は重複実行を避けるためパス単位で発火させる（`deploy-minecraft.yml` は `apps/minecraft-controller/**`、`deploy-infra.yml` は `infrastructure/**` と `apps/moneyforwardme-to-bigquery/**`、`ci.yml` は `apps/moneyforwardme-to-bigquery/**` と `.github/workflows/ci.yml`）。デプロイワークフロー側でも適用前に検証を実行する。
 
 ---
 
@@ -136,7 +137,7 @@ graph TD
 # 全モジュールのテストを一括実行
 make test
 
-# モジュール別: Minecraft Controller (Go Bot: 24件)
+# モジュール別: Minecraft Controller (Go Bot: 20件)
 make test-minecraft-controller
 
 # モジュール別: マネーフォワードME to BigQuery (Python & Shell)
