@@ -10,7 +10,7 @@ variable "region" {
 
 variable "zone" {
   type    = string
-  default = "asia-northeast1-a"
+  default = "asia-northeast1-b"
 }
 
 variable "instance_name" {

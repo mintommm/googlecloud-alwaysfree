@@ -1,20 +1,23 @@
 resource "google_compute_instance" "minecraft01" {
   name                      = var.instance_name
-  machine_type              = "e2-highcpu-2"
+  machine_type              = "c4d-highcpu-2"
   zone                      = var.zone
   tags                      = ["minecraft-server"]
   allow_stopping_for_update = true
 
   boot_disk {
     initialize_params {
-      image = "cos-cloud/cos-stable"
-      size  = 10
-      type  = "pd-balanced"
+      image                  = "cos-cloud/cos-stable"
+      size                   = 10
+      type                   = "hyperdisk-balanced"
+      provisioned_iops       = 3000
+      provisioned_throughput = 140
     }
   }
 
   network_interface {
-    network = "default"
+    network  = "default"
+    nic_type = "GVNIC"
     access_config {
       // エフェメラル外部IP
     }
@@ -35,7 +38,8 @@ resource "google_compute_instance" "minecraft01" {
   }
 
   lifecycle {
-    prevent_destroy = true
+    prevent_destroy       = false
+    create_before_destroy = true
     ignore_changes = [
       boot_disk[0].initialize_params[0].image,
     ]

@@ -137,3 +137,37 @@ run "verify_minecraft01_cloud_logging" {
     error_message = "startup-script に fluent-bit の systemd ドロップインおよび ExecStopPost 書き戻し設定が含まれていません"
   }
 }
+
+run "verify_minecraft01_compute_and_disk_config" {
+  command = plan
+
+  assert {
+    condition     = google_compute_instance.minecraft01.zone == "asia-northeast1-b"
+    error_message = "minecraft01 のゾーンが asia-northeast1-b に設定されていません"
+  }
+
+  assert {
+    condition     = google_compute_instance.minecraft01.machine_type == "c4d-highcpu-2"
+    error_message = "minecraft01 のマシンタイプが c4d-highcpu-2 に設定されていません"
+  }
+
+  assert {
+    condition     = google_compute_instance.minecraft01.boot_disk[0].initialize_params[0].type == "hyperdisk-balanced"
+    error_message = "minecraft01 のブートディスクタイプが hyperdisk-balanced に設定されていません"
+  }
+
+  assert {
+    condition     = google_compute_instance.minecraft01.boot_disk[0].initialize_params[0].provisioned_iops == 3000 && google_compute_instance.minecraft01.boot_disk[0].initialize_params[0].provisioned_throughput == 140
+    error_message = "minecraft01 の Hyperdisk パフォーマンスが無料ベースライン (3000 IOPS / 140 MiB/s) に固定されていません"
+  }
+
+  assert {
+    condition     = google_compute_instance.minecraft01.network_interface[0].nic_type == "GVNIC"
+    error_message = "minecraft01 のネットワークインターフェースに GVNIC が明示設定されていません"
+  }
+
+  assert {
+    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e TICK_DISTANCE=10")
+    error_message = "startup-script に TICK_DISTANCE=10 が設定されていません"
+  }
+}
