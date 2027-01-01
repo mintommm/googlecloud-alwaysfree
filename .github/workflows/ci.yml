@@ -1,0 +1,70 @@
+name: CI Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test-go:
+    name: Go (minecraft-controller)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.5'
+          cache: true
+          cache-dependency-path: 'apps/minecraft-controller/go.sum'
+
+      - name: Vet & Test
+        run: |
+          go vet ./apps/minecraft-controller
+          GOWORK=off go -C apps/minecraft-controller test -race -v ./...
+
+      - name: Verify Cross-Build
+        run: GOOS=linux GOARCH=amd64 go build -o /dev/null ./apps/minecraft-controller
+
+  test-moneyforwardme:
+    name: Python & Shell (moneyforwardme-to-bigquery)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
+
+      - name: Run Python & Shell Tests
+        run: make test-moneyforwardme-to-bigquery
+
+  test-terraform:
+    name: Terraform (infrastructure)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.11.4'
+
+      - name: Terraform Format Check
+        working-directory: infrastructure
+        run: terraform fmt -check
+
+      - name: Terraform Init (backend=false)
+        working-directory: infrastructure
+        run: terraform init -backend=false -no-color
+
+      - name: Terraform Validate
+        working-directory: infrastructure
+        run: terraform validate -no-color
+
+      - name: Terraform Test
+        working-directory: infrastructure
+        run: terraform test -no-color

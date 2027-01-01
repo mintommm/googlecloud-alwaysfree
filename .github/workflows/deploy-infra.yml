@@ -24,21 +24,31 @@ jobs:
       TF_VAR_discord_webhook_url: ${{ secrets.DISCORD_WEBHOOK_URL }}
     steps:
       - name: 'Checkout'
-        uses: 'actions/checkout@v4'
+        uses: 'actions/checkout@v7'
 
       - name: 'Authenticate to Google Cloud'
-        uses: 'google-github-actions/auth@v2'
+        uses: 'google-github-actions/auth@v3'
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
 
       - name: 'Setup Terraform'
-        uses: 'hashicorp/setup-terraform@v3'
+        uses: 'hashicorp/setup-terraform@v4'
         with:
-          terraform_version: '1.5.7'
+          terraform_version: '1.11.4'
+
+      - name: 'Terraform Format Check'
+        working-directory: infrastructure
+        run: 'terraform fmt -check'
 
       - name: 'Terraform Init'
         working-directory: infrastructure
         run: 'terraform init'
+
+      - name: 'Terraform Validate & Test'
+        working-directory: infrastructure
+        run: |
+          terraform validate -no-color
+          terraform test -no-color
 
       - name: 'Terraform Plan'
         working-directory: infrastructure
