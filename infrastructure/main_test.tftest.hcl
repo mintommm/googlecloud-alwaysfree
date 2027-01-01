@@ -160,4 +160,9 @@ run "verify_minecraft01_compute_and_disk_config" {
     condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e TICK_DISTANCE=12")
     error_message = "startup-script に TICK_DISTANCE=12 が設定されていません"
   }
+
+  assert {
+    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e VIEW_DISTANCE=48")
+    error_message = "startup-script に VIEW_DISTANCE=48 が設定されていません"
+  }
 }

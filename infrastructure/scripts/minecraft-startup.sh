@@ -78,4 +78,5 @@ docker run -d -i \
     -e LEVEL_NAME="$ACTIVE_WORLD" \
     -e LEVEL_SEED="$ACTIVE_SEED" \
     -e TICK_DISTANCE=12 \
+    -e VIEW_DISTANCE=48 \
     itzg/minecraft-bedrock-server:latest

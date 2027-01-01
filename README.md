@@ -37,7 +37,7 @@ graph TD
   - `e2-micro` / `us-central1-a` / Debian 12 / GCP Always Free（無料枠）。
   - 24時間常駐し、Discordコマンド受信、Cloudflare DDNS更新、外部設定リポジトリからのWebhook受信を担当。
 - **Minecraftサーバーインスタンス (`minecraft01`)**:
-  - `c4d-highcpu-2`（2 vCPU / 3 GB RAM） / `asia-northeast1-b` / `10 GB hyperdisk-balanced`（無料ベースライン `3,000 IOPS`・`140 MiB/s` 固定）/ `GVNIC` / Container-Optimized OS (`cos-stable`) / `TICK_DISTANCE=12` / オンデマンド運用（プレイ中のみ起動）。
+  - `c4d-highcpu-2`（2 vCPU / 3 GB RAM） / `asia-northeast1-b` / `10 GB hyperdisk-balanced`（無料ベースライン `3,000 IOPS`・`140 MiB/s` 固定）/ `GVNIC` / Container-Optimized OS (`cos-stable`) / `TICK_DISTANCE=12`・`VIEW_DISTANCE=48` / オンデマンド運用（プレイ中のみ起動）。
   - `e2-micro`で動かさない理由: `e2-micro`（1GB RAM）ではBedrockサーバーがメモリ不足でクラッシュするため、必要なリソースを持つインスタンスをプレイ時のみ起動してコストを抑える。
   - サービスアカウント構成: `always_free`と`minecraft01`の双方にCompute Engineデフォルトサービスアカウント（`cloud-platform`スコープ）を付与し、起動時のGCS自動リストア・バックアップ退避・Cloud Logging出力を行う。
 
@@ -122,7 +122,7 @@ graph TD
   - 公式コンテナイメージ（`docker.io/hashicorp/terraform:1.11.4`）を`podman` → `docker` → ネイティブ`terraform` CLIの順で自動選択し、同一のテストを実行可能。
   - リポジトリルートを`/workspace`へマウントし（`fmt -check`時は`:ro`）、`-backend=false`および各`*.tftest.hcl`先頭の`mock_provider "google" {}`により、GCP認証情報なしで`../apps/`配下のファイルハッシュ参照（`filesha1`）および`override_during = plan`を検証。
 - **ネイティブ仕様アサーション (`*.tftest.hcl`)**:
-  - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定・Cloud Logging有効化＆Monitoring無効化・C4D/Hyperdisk/`GVNIC`/`TICK_DISTANCE=12`設定の検証（全7件）。
+  - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定・Cloud Logging有効化＆Monitoring無効化・C4D/Hyperdisk/`GVNIC`/`TICK_DISTANCE=12`/`VIEW_DISTANCE=48`設定の検証（全7件）。
   - `moneyforwardme-to-bigquery_test.tftest.hcl`: BigQueryデータセット・テーブル・重複排除ビュー、Secret Manager、Cloud Runサービス、IAM最小権限、GCE `systemd timer`設定の検証（全5件）。
 - **CI 品質ゲート (`.github/workflows/ci.yml` ＆ デプロイ前検証)**:
   - `pull_request` / `workflow_dispatch` で Go（`go vet`・`go test -race`・Linux amd64 ビルド）、Python & Shell（`make test-moneyforwardme-to-bigquery`）、Terraform（`1.11.4`: `fmt -check`・`validate`・`test`）の全3スイートを実行。
