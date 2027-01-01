@@ -177,6 +177,7 @@ class TestMergeTransactions:
 class TestRunSync:
     """Specification tests for sync orchestration, sleep intervals, and secret updates."""
 
+    @patch("sync.bigquery.Client")
     @patch("sync.merge_transactions", return_value=3)
     @patch("sync.download_monthly_csv", return_value=b"col1\ncol2\n")
     @patch("sync.parse_mf_csv", return_value=[{"row_hash": "h1"}, {"row_hash": "h2"}, {"row_hash": "h3"}])
@@ -187,7 +188,7 @@ class TestRunSync:
     @patch("sync.time.sleep")
     def test_default_target_months_fetches_three_months_and_sleeps(
         self, mock_sleep, mock_playwright, mock_discord, mock_get_secret,
-        mock_update_secret, mock_parse, mock_download, mock_merge
+        mock_update_secret, mock_parse, mock_download, mock_merge, mock_bq_client
     ):
         mock_browser = MagicMock()
         mock_context = MagicMock()
@@ -199,6 +200,8 @@ class TestRunSync:
 
         assert result["status"] == "success"
         assert result["inserted_count"] == 3
+        mock_bq_client.assert_called_once_with(project="test-project-id")
+        assert mock_merge.call_args[0][0] is mock_bq_client.return_value
         assert mock_download.call_count == 3
         assert mock_sleep.call_count == 2
         mock_sleep.assert_called_with(3)
