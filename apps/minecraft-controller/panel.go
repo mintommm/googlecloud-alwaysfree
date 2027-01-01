@@ -30,14 +30,30 @@ type PanelState struct {
 	ActorLabel      string
 }
 
+func (s *PanelState) setStopped() {
+	s.Phase = PhaseStopped
+	s.OnlinePlayers = 0
+	s.ServerIP = ""
+	s.AutoStopAt = nil
+}
+
+func (s *PanelState) setWorld(world *ResolvedWorldConfig) {
+	if world == nil {
+		s.WorldLabel = "kiseki"
+		s.WorldLabelShort = "kiseki"
+		return
+	}
+	s.WorldLabel = world.DisplayLabel()
+	s.WorldLabelShort = world.ShortLabel()
+}
+
 type PanelManager struct {
-	mu           sync.Mutex
-	syncMu       sync.Mutex
-	channelID    string
-	messageID    string
-	state        PanelState
-	opInProgress bool
-	opName       string
+	mu        sync.Mutex
+	syncMu    sync.Mutex
+	channelID string
+	messageID string
+	state     PanelState
+	opName    string
 }
 
 func newPanelManager(channelID string) *PanelManager {
@@ -79,42 +95,25 @@ func (pm *PanelManager) UpdateState(fn func(s *PanelState)) {
 func (pm *PanelManager) IsBusy() bool {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	return pm.opInProgress || isBusyPhase(pm.state.Phase)
+	return isBusyPhase(pm.state.Phase)
 }
 
 func isBusyPhase(phase ServerPhase) bool {
 	return phase == PhaseStarting || phase == PhaseStopping || phase == PhaseSwitching
 }
 
-// TryBeginOperation acquires the exclusive panel operation lock and transitions
-// the panel into a busy phase without holding pm.mu across network calls.
-func (pm *PanelManager) TryBeginOperation(phase ServerPhase, opName, actorLabel, detail string) (bool, string) {
+// TryBeginOperation atomically checks that no busy phase is active and (when
+// requiredPhase is non-empty) that the panel is in requiredPhase before
+// transitioning to nextPhase without holding pm.mu across network calls.
+func (pm *PanelManager) TryBeginOperation(requiredPhase, nextPhase ServerPhase, opName, actorLabel, detail string) (bool, ServerPhase, string) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	if pm.opInProgress {
-		return false, pm.opName
-	}
-	pm.opInProgress = true
-	pm.opName = opName
-	pm.state.Phase = phase
-	pm.state.ActorLabel = actorLabel
-	pm.state.StatusDetail = detail
-	pm.state.AutoStopAt = nil
-	return true, ""
-}
-
-// TryBeginOperationFrom atomically checks that no operation is in progress and
-// that the panel is currently in requiredPhase before acquiring the lock.
-func (pm *PanelManager) TryBeginOperationFrom(requiredPhase, nextPhase ServerPhase, opName, actorLabel, detail string) (bool, ServerPhase, string) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	if pm.opInProgress {
+	if isBusyPhase(pm.state.Phase) {
 		return false, pm.state.Phase, pm.opName
 	}
-	if pm.state.Phase != requiredPhase {
+	if requiredPhase != "" && pm.state.Phase != requiredPhase {
 		return false, pm.state.Phase, ""
 	}
-	pm.opInProgress = true
 	pm.opName = opName
 	pm.state.Phase = nextPhase
 	pm.state.ActorLabel = actorLabel
@@ -123,18 +122,8 @@ func (pm *PanelManager) TryBeginOperationFrom(requiredPhase, nextPhase ServerPha
 	return true, pm.state.Phase, ""
 }
 
-func (pm *PanelManager) EndOperation() {
-	pm.mu.Lock()
-	pm.opInProgress = false
-	pm.opName = ""
-	pm.state.ActorLabel = ""
-	pm.state.StatusDetail = ""
-	pm.mu.Unlock()
-}
-
 func (pm *PanelManager) FinishOperation(fn func(s *PanelState)) {
 	pm.mu.Lock()
-	pm.opInProgress = false
 	pm.opName = ""
 	pm.state.ActorLabel = ""
 	pm.state.StatusDetail = ""
@@ -378,12 +367,7 @@ func refreshPanelStateFromLive(s *discordgo.Session) {
 		return
 	}
 
-	worldLabel := "kiseki"
-	worldShort := "kiseki"
-	if resolved, err := loadResolvedWorld(); err == nil && resolved != nil {
-		worldLabel = resolved.DisplayLabel()
-		worldShort = resolved.ShortLabel()
-	}
+	resolved, _ := loadResolvedWorld()
 
 	status, ip, err := getMinecraftInstanceStatusAndIP()
 	if err != nil {
@@ -405,28 +389,14 @@ func refreshPanelStateFromLive(s *discordgo.Session) {
 		if isBusyPhase(st.Phase) {
 			return
 		}
-		st.WorldLabel = worldLabel
-		st.WorldLabelShort = worldShort
+		st.setWorld(resolved)
 		if status == "RUNNING" {
 			st.Phase = PhaseRunning
 			st.ServerIP = ip
 			st.OnlinePlayers = count
 			st.AutoStopAt = autoStopPtr
 		} else {
-			st.Phase = PhaseStopped
-			st.ServerIP = ""
-			st.OnlinePlayers = 0
-			st.AutoStopAt = nil
+			st.setStopped()
 		}
 	})
-}
-
-func resolveWorldLabels(world *ResolvedWorldConfig) (string, string) {
-	if world != nil {
-		return world.DisplayLabel(), world.ShortLabel()
-	}
-	if resolved, err := loadResolvedWorld(); err == nil && resolved != nil {
-		return resolved.DisplayLabel(), resolved.ShortLabel()
-	}
-	return "kiseki", "kiseki"
 }

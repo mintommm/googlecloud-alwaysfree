@@ -173,10 +173,7 @@ func manageStreamLifecycle(dg *discordgo.Session) {
 						if isBusyPhase(st.Phase) || st.Phase != PhaseRunning {
 							return
 						}
-						st.Phase = PhaseStopped
-						st.OnlinePlayers = 0
-						st.ServerIP = ""
-						st.AutoStopAt = nil
+						st.setStopped()
 					})
 					globalPanelManager.SyncPanel(dg, false)
 				}
@@ -274,7 +271,7 @@ func triggerEmptyServerTimerLocked(dg *discordgo.Session) {
 			PlayersMutex.Unlock()
 
 			if globalPanelManager != nil {
-				ok, currentPhase, busyOp := globalPanelManager.TryBeginOperationFrom(PhaseRunning, PhaseStopping, "自動停止", "自動停止タイマー", "バックアップして停止しています...")
+				ok, currentPhase, busyOp := globalPanelManager.TryBeginOperation(PhaseRunning, PhaseStopping, "自動停止", "自動停止タイマー", "バックアップして停止しています...")
 				if !ok {
 					componentLogger("gce").Info("skipping auto-stop", "phase", string(currentPhase), "busy_op", busyOp)
 					return
@@ -292,10 +289,7 @@ func triggerEmptyServerTimerLocked(dg *discordgo.Session) {
 
 			if globalPanelManager != nil {
 				globalPanelManager.FinishOperation(func(st *PanelState) {
-					st.Phase = PhaseStopped
-					st.OnlinePlayers = 0
-					st.ServerIP = ""
-					st.AutoStopAt = nil
+					st.setStopped()
 				})
 				globalPanelManager.SyncPanel(dg, true)
 			}

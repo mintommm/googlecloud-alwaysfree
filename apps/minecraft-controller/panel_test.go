@@ -117,17 +117,17 @@ func TestBuildPanelMessage(t *testing.T) {
 func TestPanelManagerOperationLock(t *testing.T) {
 	pm := newPanelManager("chan-1")
 
-	ok, busy := pm.TryBeginOperation(PhaseStarting, "サーバー起動", "alice", "起動中...")
-	if !ok || busy != "" {
-		t.Fatalf("first TryBeginOperation failed: ok=%v busy=%q", ok, busy)
+	ok, cur, busy := pm.TryBeginOperation("", PhaseStarting, "サーバー起動", "alice", "起動中...")
+	if !ok || cur != PhaseStarting || busy != "" {
+		t.Fatalf("first TryBeginOperation failed: ok=%v cur=%s busy=%q", ok, cur, busy)
 	}
 	if !pm.IsBusy() {
 		t.Fatalf("expected IsBusy() == true")
 	}
 
-	ok2, busy2 := pm.TryBeginOperation(PhaseStopping, "サーバー停止", "bob", "停止中...")
-	if ok2 || busy2 != "サーバー起動" {
-		t.Fatalf("second TryBeginOperation should be rejected: ok=%v busy=%q", ok2, busy2)
+	ok2, cur2, busy2 := pm.TryBeginOperation("", PhaseStopping, "サーバー停止", "bob", "停止中...")
+	if ok2 || cur2 != PhaseStarting || busy2 != "サーバー起動" {
+		t.Fatalf("second TryBeginOperation should be rejected: ok=%v cur=%s busy=%q", ok2, cur2, busy2)
 	}
 
 	pm.FinishOperation(func(st *PanelState) {
@@ -138,38 +138,35 @@ func TestPanelManagerOperationLock(t *testing.T) {
 		t.Fatalf("expected IsBusy() == false after FinishOperation")
 	}
 
-	ok3, busy3 := pm.TryBeginOperation(PhaseStopping, "サーバー停止", "bob", "停止中...")
-	if !ok3 || busy3 != "" {
-		t.Fatalf("TryBeginOperation after FinishOperation failed: ok=%v busy=%q", ok3, busy3)
-	}
-	pm.FinishOperation(func(st *PanelState) {
-		st.Phase = PhaseRunning
-	})
-
 	// Now Phase is PhaseRunning; starting should be rejected with empty busyOp.
-	if ok, cur, busyOp := pm.TryBeginOperationFrom(PhaseStopped, PhaseStarting, "サーバー起動", "alice", "起動中..."); ok || cur != PhaseRunning || busyOp != "" {
+	if ok, cur, busyOp := pm.TryBeginOperation(PhaseStopped, PhaseStarting, "サーバー起動", "alice", "起動中..."); ok || cur != PhaseRunning || busyOp != "" {
 		t.Fatalf("expected start while running to be rejected: ok=%v cur=%s busy=%q", ok, cur, busyOp)
 	}
 	// Stopping from PhaseRunning should succeed.
-	if ok, cur, busyOp := pm.TryBeginOperationFrom(PhaseRunning, PhaseStopping, "サーバー停止", "bob", "停止中..."); !ok || cur != PhaseStopping || busyOp != "" {
+	if ok, cur, busyOp := pm.TryBeginOperation(PhaseRunning, PhaseStopping, "サーバー停止", "bob", "停止中..."); !ok || cur != PhaseStopping || busyOp != "" {
 		t.Fatalf("expected stop while running to succeed: ok=%v cur=%s busy=%q", ok, cur, busyOp)
 	}
 	// Starting while stopping is busy should return busyOp.
-	if ok, cur, busyOp := pm.TryBeginOperationFrom(PhaseStopped, PhaseStarting, "サーバー起動", "alice", "起動中..."); ok || cur != PhaseStopping || busyOp != "サーバー停止" {
+	if ok, cur, busyOp := pm.TryBeginOperation(PhaseStopped, PhaseStarting, "サーバー起動", "alice", "起動中..."); ok || cur != PhaseStopping || busyOp != "サーバー停止" {
 		t.Fatalf("expected start while stopping to return busyOp: ok=%v cur=%s busy=%q", ok, cur, busyOp)
 	}
 	pm.FinishOperation(func(st *PanelState) {
-		st.Phase = PhaseStopped
+		st.setStopped()
 	})
 	// Stopping from PhaseStopped should be rejected with empty busyOp.
-	if ok, cur, busyOp := pm.TryBeginOperationFrom(PhaseRunning, PhaseStopping, "サーバー停止", "bob", "停止中..."); ok || cur != PhaseStopped || busyOp != "" {
+	if ok, cur, busyOp := pm.TryBeginOperation(PhaseRunning, PhaseStopping, "サーバー停止", "bob", "停止中..."); ok || cur != PhaseStopped || busyOp != "" {
 		t.Fatalf("expected stop while stopped to be rejected: ok=%v cur=%s busy=%q", ok, cur, busyOp)
 	}
 	// Starting from PhaseStopped should succeed.
-	if ok, cur, busyOp := pm.TryBeginOperationFrom(PhaseStopped, PhaseStarting, "サーバー起動", "alice", "起動中..."); !ok || cur != PhaseStarting || busyOp != "" {
+	if ok, cur, busyOp := pm.TryBeginOperation(PhaseStopped, PhaseStarting, "サーバー起動", "alice", "起動中..."); !ok || cur != PhaseStarting || busyOp != "" {
 		t.Fatalf("expected start while stopped to succeed: ok=%v cur=%s busy=%q", ok, cur, busyOp)
 	}
-	pm.EndOperation()
+	pm.FinishOperation(func(st *PanelState) {
+		st.setStopped()
+	})
+	if pm.IsBusy() {
+		t.Fatalf("expected IsBusy() == false after final FinishOperation")
+	}
 }
 
 func TestFormatMessages(t *testing.T) {

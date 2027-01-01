@@ -597,8 +597,7 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 			notifyGitOpsInfo(formatSettingsDeferredMessage(resolvedWorld.ShortLabel()))
 			if globalPanelManager != nil && !globalPanelManager.IsBusy() {
 				globalPanelManager.UpdateState(func(st *PanelState) {
-					st.WorldLabel = resolvedWorld.DisplayLabel()
-					st.WorldLabelShort = resolvedWorld.ShortLabel()
+					st.setWorld(resolvedWorld)
 				})
 				globalPanelManager.SyncPanel(globalDiscordSession, false)
 			}
@@ -627,12 +626,8 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 		}
 		if switchFailedClosed {
 			globalPanelManager.FinishOperation(func(st *PanelState) {
-				st.Phase = PhaseStopped
-				st.WorldLabel = resolvedWorld.DisplayLabel()
-				st.WorldLabelShort = resolvedWorld.ShortLabel()
-				st.OnlinePlayers = 0
-				st.ServerIP = ""
-				st.AutoStopAt = nil
+				st.setStopped()
+				st.setWorld(resolvedWorld)
 			})
 			globalPanelManager.SyncPanel(globalDiscordSession, true)
 			return
@@ -640,13 +635,14 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 		if switchResultErr == nil {
 			globalPanelManager.FinishOperation(func(st *PanelState) {
 				st.Phase = PhaseRunning
-				st.WorldLabel = resolvedWorld.DisplayLabel()
-				st.WorldLabelShort = resolvedWorld.ShortLabel()
+				st.setWorld(resolvedWorld)
 			})
 			globalPanelManager.SyncPanel(globalDiscordSession, true)
 			return
 		}
-		globalPanelManager.EndOperation()
+		globalPanelManager.FinishOperation(func(st *PanelState) {
+			st.Phase = PhaseRunning
+		})
 		refreshPanelStateFromLive(globalDiscordSession)
 		globalPanelManager.SyncPanel(globalDiscordSession, true)
 	}()
@@ -655,7 +651,7 @@ func applyGitOpsChangesWithOptions(opts gitOpsApplyOptions) (*ResolvedWorldConfi
 	if !opts.isStartup && globalPanelManager != nil {
 		beforeSwitch = func(prevWorldID string) error {
 			detail := fmt.Sprintf("`%s` → %s へ切り替えています...", prevWorldID, resolvedWorld.ShortLabel())
-			ok, busyOp := globalPanelManager.TryBeginOperation(PhaseSwitching, "ワールド切替", "設定リポジトリ更新", detail)
+			ok, _, busyOp := globalPanelManager.TryBeginOperation("", PhaseSwitching, "ワールド切替", "設定リポジトリ更新", detail)
 			if !ok {
 				return fmt.Errorf("現在「%s」を実行中のためワールド切替をスキップしました", busyOp)
 			}

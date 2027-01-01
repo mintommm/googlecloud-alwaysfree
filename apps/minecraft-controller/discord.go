@@ -146,7 +146,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		}()
 
 	case "start":
-		ok, _, busyOp := globalPanelManager.TryBeginOperationFrom(PhaseStopped, PhaseStarting, "サーバー起動", callerLabel, "起動しています...")
+		ok, _, busyOp := globalPanelManager.TryBeginOperation(PhaseStopped, PhaseStarting, "サーバー起動", callerLabel, "起動しています...")
 		if !ok {
 			if busyOp != "" {
 				respondEphemeral(s, i, fmt.Sprintf("⏳ 現在「%s」を実行中です。完了までお待ちください。", busyOp))
@@ -191,15 +191,13 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 				},
 			})
 
-			worldLabel, worldShort := resolveWorldLabels(resolvedWorld)
+			if resolvedWorld == nil {
+				resolvedWorld, _ = loadResolvedWorld()
+			}
 			if err != nil {
 				globalPanelManager.FinishOperation(func(st *PanelState) {
-					st.Phase = PhaseStopped
-					st.WorldLabel = worldLabel
-					st.WorldLabelShort = worldShort
-					st.OnlinePlayers = 0
-					st.ServerIP = ""
-					st.AutoStopAt = nil
+					st.setStopped()
+					st.setWorld(resolvedWorld)
 				})
 				_, _ = s.ChannelMessageSendEmbed(notifyCh, buildStartupFailedEmbed(err))
 				globalPanelManager.SyncPanel(s, true)
@@ -208,19 +206,18 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 
 			globalPanelManager.FinishOperation(func(st *PanelState) {
 				st.Phase = PhaseRunning
-				st.WorldLabel = worldLabel
-				st.WorldLabelShort = worldShort
+				st.setWorld(resolvedWorld)
 				st.OnlinePlayers = 0
 				st.ServerIP = ip
 				st.AutoStopAt = nil
 			})
-			_, _ = s.ChannelMessageSend(notifyCh, formatStartupCompleteMessage(callerMention, worldShort, propagated))
+			_, _ = s.ChannelMessageSend(notifyCh, formatStartupCompleteMessage(callerMention, resolvedWorld.ShortLabel(), propagated))
 			globalPanelManager.SyncPanel(s, true)
 			go manageStreamLifecycle(s)
 		}()
 
 	case "stop":
-		ok, _, busyOp := globalPanelManager.TryBeginOperationFrom(PhaseRunning, PhaseStopping, "サーバー停止", callerLabel, "バックアップして停止しています...")
+		ok, _, busyOp := globalPanelManager.TryBeginOperation(PhaseRunning, PhaseStopping, "サーバー停止", callerLabel, "バックアップして停止しています...")
 		if !ok {
 			if busyOp != "" {
 				respondEphemeral(s, i, fmt.Sprintf("⏳ 現在「%s」を実行中です。完了までお待ちください。", busyOp))
@@ -234,10 +231,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			globalPanelManager.SyncPanel(s, false)
 			executeOfflineBackupSequence(s)
 			globalPanelManager.FinishOperation(func(st *PanelState) {
-				st.Phase = PhaseStopped
-				st.OnlinePlayers = 0
-				st.ServerIP = ""
-				st.AutoStopAt = nil
+				st.setStopped()
 			})
 			globalPanelManager.SyncPanel(s, true)
 		}()
