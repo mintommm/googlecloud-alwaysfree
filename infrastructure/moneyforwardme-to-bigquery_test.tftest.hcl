@@ -1,3 +1,5 @@
+mock_provider "google" {}
+
 variables {
   project_id          = "test-project-12345"
   allow_list_users    = "PlayerOne,PlayerTwo"
