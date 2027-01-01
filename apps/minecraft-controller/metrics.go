@@ -96,6 +96,7 @@ func buildMetricsScript(intervalSec, duEveryN int, once bool) string {
 
 	const header = `DISK_TARGET="/mnt/stateful_partition"
 [ -d "$DISK_TARGET" ] || DISK_TARGET="/"
+AWK_BIN=$(command -v awk 2>/dev/null || echo awk)
 DATA_DIR=$(sudo docker volume inspect --format '{{.Mountpoint}}' minecraft-data 2>/dev/null || echo "/var/lib/docker/volumes/minecraft-data/_data")
 
 emit_sample() {
@@ -135,30 +136,7 @@ emit_sample() {
 
   HOST_DISK_WRITE_BYTES=$(awk '$3 ~ /^(sd[a-z]|vd[a-z]|nvme[0-9]+n[0-9]+)$/ { w += $10 } END { printf "%.0f\n", w * 512 }' /proc/diskstats 2>/dev/null || true)
 
-  PROC_IO=$(ls /proc 2>/dev/null | sudo awk '
-    /^[0-9]+$/ {
-      pid = $0
-      io = "/proc/" pid "/io"
-      wb = -1
-      while ((getline line < io) > 0) {
-        if (line ~ /^write_bytes:/) {
-          split(line, f, " ")
-          wb = f[2] + 0
-          break
-        }
-      }
-      close(io)
-      if (wb > 0) {
-        cf = "/proc/" pid "/comm"
-        name = "?"
-        if ((getline cname < cf) > 0) name = cname
-        close(cf)
-        gsub(/[^a-zA-Z0-9._-]/, "_", name)
-        printf "%s:%s:%.0f,", pid, name, wb
-      }
-    }
-  ' 2>/dev/null || true)
-
+  CG=""
   C_PID=""
   C_RUNNING=""
   C_OOM_KILLED=""
@@ -224,6 +202,64 @@ emit_sample() {
       ;;
   esac
 
+  PROC_IO=$(ls /proc 2>/dev/null | sudo "$AWK_BIN" '
+    /^[0-9]+$/ {
+      pid = $0
+      io = "/proc/" pid "/io"
+      wb = -1
+      while ((getline line < io) > 0) {
+        if (line ~ /^write_bytes:/) {
+          split(line, f, " ")
+          wb = f[2] + 0
+          break
+        }
+      }
+      close(io)
+      if (wb > 0) {
+        cf = "/proc/" pid "/comm"
+        name = "?"
+        if ((getline cname < cf) > 0) name = cname
+        close(cf)
+        gsub(/[^a-zA-Z0-9._-]/, "_", name)
+        printf "%s:%s:%.0f,", pid, name, wb
+      }
+    }
+  ' 2>/dev/null || true)
+
+  if [ -z "$PROC_IO" ]; then
+    PROC_IO=$(
+      for d in /sys/fs/cgroup/system.slice/* /sys/fs/cgroup/docker/*; do
+        [ -r "$d/io.stat" ] && printf '%s\n' "$d"
+      done | awk -v mc_cg="$CG" '
+        {
+          dir = $0
+          f = dir "/io.stat"
+          wb = 0
+          while ((getline line < f) > 0) {
+            n = split(line, a, " ")
+            for (i = 2; i <= n; i++) {
+              if (a[i] ~ /^wbytes=/) {
+                sub(/^wbytes=/, "", a[i])
+                wb += a[i] + 0
+              }
+            }
+          }
+          close(f)
+          if (wb > 0) {
+            if (mc_cg != "" && dir == mc_cg) {
+              name = "minecraft-bedrock"
+            } else {
+              name = dir
+              sub(/^.*\//, "", name)
+              gsub(/[^a-zA-Z0-9._-]/, "_", name)
+            }
+            printf "cg:%s:%.0f,", name, wb
+          }
+        }
+      ' 2>/dev/null || true
+    )
+  fi
+
   WORLD_ID=""
   if sudo test -f "$DATA_DIR/server.properties" 2>/dev/null; then
     WORLD_ID=$(sudo grep "^level-name=" "$DATA_DIR/server.properties" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\r[:space:]" || true)
@@ -263,9 +299,10 @@ while true; do
   fi
   emit_sample "$RUN_DU" "$ITER"
   ITER=$((ITER + 1))
-  if ! read -r -t %d _; then
-    rc=$?
-    [ "$rc" -le 128 ] && exit 0
+  read -r -t %d _
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ "$rc" -le 128 ]; then
+    exit 0
   fi
 done
 `, duEveryN, intervalSec)

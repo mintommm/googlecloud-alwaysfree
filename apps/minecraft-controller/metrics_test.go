@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 func attrsToMap(attrs []any) map[string]any {
@@ -24,8 +25,14 @@ func TestBuildMetricsScript(t *testing.T) {
 	streamScript := buildMetricsScript(metricsSampleIntervalSec, metricsDiskUsageEveryN, false)
 	for _, want := range []string{
 		"/mnt/stateful_partition",
+		`AWK_BIN=$(command -v awk`,
+		`sudo "$AWK_BIN"`,
+		"/sys/fs/cgroup/system.slice/*",
+		"/sys/fs/cgroup/docker/*",
+		"io.stat",
 		"ITER % 5",
-		"read -r -t 60",
+		"read -r -t 60 _",
+		`if [ "$rc" -ne 0 ] && [ "$rc" -le 128 ]; then`,
 		"getline",
 		"METRICS_LINE",
 		"while true; do",
@@ -34,10 +41,15 @@ func TestBuildMetricsScript(t *testing.T) {
 			t.Errorf("stream script missing %q", want)
 		}
 	}
+	if strings.Contains(streamScript, "if ! read -r -t") {
+		t.Errorf("stream script must not negate read -r -t exit code")
+	}
 
 	onceScript := buildMetricsScript(metricsSampleIntervalSec, metricsDiskUsageEveryN, true)
 	for _, want := range []string{
 		"/mnt/stateful_partition",
+		`sudo "$AWK_BIN"`,
+		"io.stat",
 		"getline",
 		"METRICS_LINE",
 		"emit_sample 1 0",
@@ -64,6 +76,38 @@ func TestBuildMetricsScript(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("BashLoopTimeoutAndEOF", func(t *testing.T) {
+		shortScript := buildMetricsScript(1, 5, false)
+		idx := strings.Index(shortScript, "\nITER=0\n")
+		if idx < 0 {
+			t.Fatalf("could not locate loop section in generated script")
+		}
+		loopOnly := "emit_sample() { echo \"sample:$2\"; }\n" + shortScript[idx:]
+
+		cmd := exec.Command("bash", "-c", loopOnly)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatalf("StdinPipe error: %v", err)
+		}
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("Start error: %v", err)
+		}
+
+		// Hold stdin open across one timeout so the loop must emit at least two iterations before EOF exits.
+		time.Sleep(1500 * time.Millisecond)
+		if err := stdin.Close(); err != nil {
+			t.Fatalf("Close stdin error: %v", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("expected clean exit 0 on EOF, got err: %v (out=%q)", err, out.String())
+		}
+		if !strings.Contains(out.String(), "sample:0") || !strings.Contains(out.String(), "sample:1") {
+			t.Errorf("expected loop to continue across timeout and emit sample:0 and sample:1, got %q", out.String())
+		}
+	})
 }
 
 func TestParseMetricsLine(t *testing.T) {
@@ -119,6 +163,28 @@ func TestParseMetricsLine(t *testing.T) {
 		}
 		if len(s.procWriteBytes) != 1 || s.procWriteBytes["101:fluent-bit"] != 1024 {
 			t.Errorf("unexpected procWriteBytes: %v", s.procWriteBytes)
+		}
+	})
+
+	t.Run("CgroupFallbackTokens", func(t *testing.T) {
+		line := "METRICS_LINE iter=0 ts_ms=1798780000000 world=kiseki proc_io=cg:fluent-bit.service:10485760,cg:minecraft-bedrock:2097152,"
+		s, ok := parseMetricsLine(line)
+		if !ok {
+			t.Fatal("expected parseMetricsLine to succeed for cgroup fallback tokens")
+		}
+		if s.procWriteBytes["cg:fluent-bit.service"] != 10485760 {
+			t.Errorf("procWriteBytes[cg:fluent-bit.service] = %d, want 10485760", s.procWriteBytes["cg:fluent-bit.service"])
+		}
+		if s.procWriteBytes["cg:minecraft-bedrock"] != 2097152 {
+			t.Errorf("procWriteBytes[cg:minecraft-bedrock] = %d, want 2097152", s.procWriteBytes["cg:minecraft-bedrock"])
+		}
+		var tracker metricsTracker
+		m := attrsToMap(tracker.buildLogAttrs(s, "startup", 0, "kiseki"))
+		if m["top_cum_write_proc"] != "fluent-bit.service" || m["top_cum_write_mb"] != 10.0 {
+			t.Errorf("unexpected cumulative top writer from cgroup fallback: %v", m)
+		}
+		if m["top_cum_write_procs"] != "fluent-bit.service:10.0MB,minecraft-bedrock:2.0MB" {
+			t.Errorf("top_cum_write_procs = %v", m["top_cum_write_procs"])
 		}
 	})
 
