@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/logging"
@@ -184,9 +185,12 @@ func initLogger(ctx context.Context, projectID string) func() {
 	slog.SetDefault(slog.New(newTeeSlogHandler(os.Stdout, sink, level)))
 	componentLogger("logger").Info("cloud logging initialized", "project", projectID, "log_id", CloudLoggingLogID)
 
+	var closeOnce sync.Once
 	return func() {
-		if err := client.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "cloud logging close error: %v\n", err)
-		}
+		closeOnce.Do(func() {
+			if err := client.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "cloud logging close error: %v\n", err)
+			}
+		})
 	}
 }

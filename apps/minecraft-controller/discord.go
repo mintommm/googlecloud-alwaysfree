@@ -12,7 +12,7 @@ import (
 )
 
 // discordgo's internal reconnect can transiently drop DataReady; wait for 3 consecutive failures before forcing Close/Open or exiting for systemd recovery.
-func startDiscordWatchdog(dg *discordgo.Session) {
+func startDiscordWatchdog(dg *discordgo.Session, flushLogs func()) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
@@ -41,6 +41,9 @@ func startDiscordWatchdog(dg *discordgo.Session) {
 		if err := dg.Open(); err != nil {
 			componentLogger("watchdog").Error("discord gateway reconnect failed", "attempt", consecutiveFailures, "max_attempts", 3, "err", err)
 			componentLogger("watchdog").Error("discord gateway remained disconnected after 3 checks; exiting for systemd restart")
+			if flushLogs != nil {
+				flushLogs()
+			}
 			os.Exit(1)
 		} else {
 			componentLogger("watchdog").Info("discord gateway reconnected")

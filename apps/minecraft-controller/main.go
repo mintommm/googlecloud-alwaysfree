@@ -142,7 +142,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	go startDiscordWatchdog(dg)
+	go startDiscordWatchdog(dg, closeLogger)
 
 	logger.Info("bot is ready", "zone", Zone, "instance", InstanceName)
 	sc := make(chan os.Signal, 1)

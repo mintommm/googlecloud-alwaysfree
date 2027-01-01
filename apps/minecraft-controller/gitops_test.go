@@ -242,3 +242,18 @@ func TestStartupSequenceOrderAndFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestTruncateForLog(t *testing.T) {
+	if got := truncateForLog("  hello world  ", 20); got != "hello world" {
+		t.Errorf("got %q, want %q", got, "hello world")
+	}
+	if got := truncateForLog("あいうえお", 5); got != "あいうえお" {
+		t.Errorf("exact rune length should not truncate: got %q", got)
+	}
+	if got := truncateForLog("あいうえおかき", 4); got != "あいうえ...(truncated)" {
+		t.Errorf("got %q, want %q", got, "あいうえ...(truncated)")
+	}
+	if got := truncateForLog("hello", 0); got != "" {
+		t.Errorf("maxLen=0 should return empty string, got %q", got)
+	}
+}

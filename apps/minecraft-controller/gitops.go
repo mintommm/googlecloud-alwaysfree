@@ -295,6 +295,18 @@ func verifyRuleApplicationOutput(expectedRules map[string]string, output string)
 	return nil
 }
 
+func truncateForLog(s string, maxLen int) string {
+	trimmed := strings.TrimSpace(s)
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxLen {
+		return trimmed
+	}
+	return string(runes[:maxLen]) + "...(truncated)"
+}
+
 func applyWorldRulesWithRetry(
 	ctx context.Context,
 	world *ResolvedWorldConfig,
@@ -316,21 +328,27 @@ func applyWorldRulesWithRetry(
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		out, err := runner(script)
+		consoleOut := ""
 		if err != nil {
 			lastErr = fmt.Errorf("ルール送信エラー: %w", err)
 		} else if verifyErr := verifyRuleApplicationOutput(world.Rules, out); verifyErr != nil {
 			lastErr = verifyErr
+			consoleOut = truncateForLog(out, 500)
 		} else {
 			logger.Info("world rules verified", "world", world.ID, "attempt", attempt, "rules_count", len(world.Rules))
 			return nil
 		}
 
-		logger.Warn("world rule application attempt failed",
+		warnAttrs := []any{
 			"world", world.ID,
 			"attempt", attempt,
 			"max_attempts", maxAttempts,
 			"err", lastErr,
-		)
+		}
+		if consoleOut != "" {
+			warnAttrs = append(warnAttrs, "console_output", consoleOut)
+		}
+		logger.Warn("world rule application attempt failed", warnAttrs...)
 
 		if attempt < maxAttempts {
 			if onRetry != nil {
