@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -35,17 +35,18 @@ func startDiscordWatchdog(dg *discordgo.Session) {
 
 		consecutiveFailures++
 		if consecutiveFailures < 3 {
-			log.Printf("Discord Gateway check failed (%d/3): waiting for native auto-reconnect...", consecutiveFailures)
+			componentLogger("watchdog").Warn("discord gateway check failed; waiting for auto-reconnect", "attempt", consecutiveFailures, "max_attempts", 3)
 			continue
 		}
 
-		log.Printf("Discord Gateway check failed (%d/3): attempting explicit reconnect...", consecutiveFailures)
+		componentLogger("watchdog").Warn("discord gateway check failed; attempting explicit reconnect", "attempt", consecutiveFailures, "max_attempts", 3)
 		_ = dg.Close()
 		if err := dg.Open(); err != nil {
-			log.Printf("Discord Gateway reconnect error (%d/3): %v", consecutiveFailures, err)
-			log.Fatalf("Discord Gateway remained disconnected for 3 consecutive checks; exiting for systemd restart")
+			componentLogger("watchdog").Error("discord gateway reconnect failed", "attempt", consecutiveFailures, "max_attempts", 3, "err", err)
+			componentLogger("watchdog").Error("discord gateway remained disconnected after 3 checks; exiting for systemd restart")
+			os.Exit(1)
 		} else {
-			log.Println("Discord Gateway reconnected")
+			componentLogger("watchdog").Info("discord gateway reconnected")
 			consecutiveFailures = 0
 		}
 	}
@@ -114,7 +115,7 @@ func handleCloudLogsCommand(s *discordgo.Session, i *discordgo.InteractionCreate
 				break
 			}
 			if err != nil {
-				log.Printf("ログ反復取得エラー: %v", err)
+				componentLogger("discord").Error("cloud logging entry iteration failed", "err", err)
 				break
 			}
 
@@ -236,7 +237,7 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 			}
 
 			if err := updateMinecraftDNS(ip); err != nil {
-				log.Printf("minecraft.krmtn.org 更新エラー: %v", err)
+				componentLogger("dns").Error("failed to update minecraft DNS record", "record", "minecraft.krmtn.org", "ip", ip, "err", err)
 			}
 
 			propagated := waitForDNSPropagation(ip, 30*time.Second)

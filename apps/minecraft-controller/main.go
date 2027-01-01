@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"log"
 	"os"
 	"os/signal"
 	"regexp"
@@ -62,10 +61,6 @@ func init() {
 }
 
 func main() {
-	if Token == "" || GuildID == "" {
-		log.Fatal("Required environment variables (DISCORD_TOKEN, DISCORD_GUILD_ID) must be set")
-	}
-
 	if Zone == "" {
 		Zone = "asia-northeast1-a"
 	}
@@ -76,24 +71,38 @@ func main() {
 		GCPProjectID = "mintommm-alwaysfree-gce"
 	}
 
+	closeLogger := initLogger(context.Background(), GCPProjectID)
+	defer closeLogger()
+	logger := componentLogger("main")
+
+	if Token == "" || GuildID == "" {
+		logger.Error("required environment variables missing", "required", "DISCORD_TOKEN,DISCORD_GUILD_ID")
+		closeLogger()
+		os.Exit(1)
+	}
+
 	go updateSelfDDNS()
 	go startWebhookServer()
 
 	dg, err := discordgo.New("Bot " + Token)
 	if err != nil {
-		log.Fatalf("Error creating Discord session: %v", err)
+		logger.Error("failed to create discord session", "err", err)
+		closeLogger()
+		os.Exit(1)
 	}
 	globalDiscordSession = dg
 
 	dg.AddHandler(func(s *discordgo.Session, r *discordgo.Ready) {
-		log.Printf("Bot logged in as: %v#%v", s.State.User.Username, s.State.User.Discriminator)
+		componentLogger("discord").Info("bot logged in", "username", s.State.User.Username, "discriminator", s.State.User.Discriminator)
 		go manageStreamLifecycle(dg)
 		go startBackupTicker(dg)
 	})
 	dg.AddHandler(interactionCreate)
 
 	if err := dg.Open(); err != nil {
-		log.Fatalf("Error opening Discord connection: %v", err)
+		logger.Error("failed to open discord connection", "err", err)
+		closeLogger()
+		os.Exit(1)
 	}
 	defer dg.Close()
 
@@ -136,12 +145,14 @@ func main() {
 	}
 
 	if _, err := dg.ApplicationCommandBulkOverwrite(dg.State.User.ID, GuildID, commands); err != nil {
-		log.Fatalf("Could not register application commands: %v", err)
+		logger.Error("failed to register application commands", "err", err)
+		closeLogger()
+		os.Exit(1)
 	}
 
 	go startDiscordWatchdog(dg)
 
-	log.Println("Bot is ready. Managing Minecraft server and lifecycles...")
+	logger.Info("bot is ready", "zone", Zone, "instance", InstanceName)
 	sc := make(chan os.Signal, 1)
 	signal.Notify(sc, syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
 	<-sc

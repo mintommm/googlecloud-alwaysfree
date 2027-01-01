@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -13,20 +12,21 @@ import (
 )
 
 func updateSelfDDNS() {
+	logger := componentLogger("ddns")
 	if CFAPIToken == "" || CFZoneID == "" {
-		log.Println("Cloudflare 設定が未指定のため自己修復 DDNS をスキップします")
+		logger.Warn("skipping self DDNS update because Cloudflare credentials are not configured")
 		return
 	}
 
 	ip, err := getGCEExternalIP()
 	if err != nil {
-		log.Printf("GCE 外部 IP 取得失敗: %v", err)
+		logger.Error("failed to fetch GCE external IP", "err", err)
 		return
 	}
 
 	api, err := cloudflare.NewWithAPIToken(CFAPIToken)
 	if err != nil {
-		log.Printf("Cloudflare クライアント初期化失敗: %v", err)
+		logger.Error("failed to initialize Cloudflare client", "err", err)
 		return
 	}
 
@@ -38,14 +38,14 @@ func updateSelfDDNS() {
 		Type: "A",
 	})
 	if err != nil {
-		log.Printf("DNS レコード取得失敗: %v", err)
+		logger.Error("failed to list DNS records", "record", "alwaysfree.krmtn.org", "err", err)
 		return
 	}
 
 	proxied := true
 	if len(records) > 0 {
 		if records[0].Content == ip {
-			log.Printf("alwaysfree.krmtn.org は最新 IP (%s) です", ip)
+			logger.Info("self DDNS record already up to date", "record", "alwaysfree.krmtn.org", "ip", ip)
 			return
 		}
 		_, err = api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(CFZoneID), cloudflare.UpdateDNSRecordParams{
@@ -56,7 +56,7 @@ func updateSelfDDNS() {
 			Proxied: &proxied,
 		})
 		if err != nil {
-			log.Printf("alwaysfree.krmtn.org 更新失敗: %v", err)
+			logger.Error("failed to update self DDNS record", "record", "alwaysfree.krmtn.org", "ip", ip, "err", err)
 			return
 		}
 	} else {
@@ -67,11 +67,11 @@ func updateSelfDDNS() {
 			Proxied: &proxied,
 		})
 		if err != nil {
-			log.Printf("alwaysfree.krmtn.org 作成失敗: %v", err)
+			logger.Error("failed to create self DDNS record", "record", "alwaysfree.krmtn.org", "ip", ip, "err", err)
 			return
 		}
 	}
-	log.Printf("【自己修復 DDNS 完了】alwaysfree.krmtn.org -> %s (Proxied: true)", ip)
+	logger.Info("self DDNS record updated", "record", "alwaysfree.krmtn.org", "ip", ip, "proxied", true)
 }
 
 const MinecraftDNSTTL = 60

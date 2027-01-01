@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -131,7 +130,7 @@ func manageStreamLifecycle(dg *discordgo.Session) {
 				err := waitForBedrockServerReady(readyCtx, 3*time.Second, "")
 				readyCancel()
 				if err != nil {
-					log.Printf("ログストリーム待機中断 (コンテナ未準備): %v", err)
+					componentLogger("stream").Warn("container not ready for log stream", "err", err)
 					select {
 					case <-ctx.Done():
 						return
@@ -141,10 +140,10 @@ func manageStreamLifecycle(dg *discordgo.Session) {
 				}
 
 				syncOnlinePlayersDirect(dg)
-				log.Println("【ストリーム開始】ログ監視ストリームを確立します")
+				componentLogger("stream").Info("starting container log stream")
 				err = startLogStreamProcess(ctx, dg)
 				if err != nil {
-					log.Printf("ストリーム切断: %v。5秒後に再接続します", err)
+					componentLogger("stream").Warn("container log stream disconnected; retrying in 5s", "err", err)
 				}
 				select {
 				case <-ctx.Done():
@@ -167,7 +166,7 @@ func stopLogStream() {
 	if streamCancel != nil {
 		streamCancel()
 		streamCancel = nil
-		log.Println("【ストリーム停止】常時ログストリーミングを終了しました")
+		componentLogger("stream").Info("stopped container log stream")
 	}
 	streamMu.Unlock()
 }
@@ -294,9 +293,9 @@ func startBackupTicker(dg *discordgo.Session) {
 		select {
 		case <-ticker.C:
 			if isGCEInstanceRunning() {
-				log.Println("【定期バックアップ開始】サイレントバックアップを実行します")
+				componentLogger("backup").Info("starting scheduled silent backup")
 				if _, err := executeOnlineBackupFlow(); err != nil {
-					log.Printf("定期バックアップ失敗: %v", err)
+					componentLogger("backup").Error("scheduled backup failed", "err", err)
 				}
 			}
 		case <-ctx.Done():
@@ -393,7 +392,7 @@ func executeOnlineBackupFlow() (string, error) {
 		return worldID, fmt.Errorf("GCS バックアップ失敗: %w", err)
 	}
 
-	log.Printf("【バックアップ完了】gs://%s-minecraft-backup/world-data-%s.tar.gz へ退避しました", GCPProjectID, worldID)
+	componentLogger("backup").Info("world backup uploaded", "bucket", GCPProjectID+"-minecraft-backup", "world", worldID, "object", "world-data-"+worldID+".tar.gz")
 	return worldID, nil
 }
 
@@ -498,7 +497,7 @@ func syncOnlinePlayersDirect(dg *discordgo.Session) {
 				triggerEmptyServerTimerLocked(dg)
 			}
 			PlayersMutex.Unlock()
-			log.Printf("【同期完了】インメモリオンラインプレイヤー数を実態（%d人）に補正しました", count)
+			componentLogger("stream").Info("online player count synced", "players", count)
 			return
 		}
 	}

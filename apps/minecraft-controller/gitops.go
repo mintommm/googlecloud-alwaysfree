@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -264,7 +263,7 @@ func switchWorldIfNeeded(world *ResolvedWorldConfig) (string, error) {
 	if currentWorldID == world.ID {
 		return "", nil
 	}
-	log.Printf("【ワールド切り替え】%q -> %q", currentWorldID, world.ID)
+	componentLogger("gitops").Info("switching active world", "from", currentWorldID, "to", world.ID)
 
 	_, _ = executeRemoteCommandWithTimeout("sudo docker stop -t 10 minecraft-bedrock || true", 60*time.Second)
 
@@ -277,7 +276,7 @@ func switchWorldIfNeeded(world *ResolvedWorldConfig) (string, error) {
 		if _, err := executeRemoteCommandWithTimeout(backupScript, 5*time.Minute); err != nil {
 			return currentWorldID, fmt.Errorf("切り替え前の旧ワールド (%s) バックアップに失敗したため切り替えを中断しました: %w", currentWorldID, err)
 		}
-		log.Printf("【旧ワールド退避完了】world-data-%s.tar.gz を GCS へ保存しました", currentWorldID)
+		componentLogger("gitops").Info("previous world backup completed", "world", currentWorldID)
 	}
 
 	switchScript, err := buildWorldSwitchScript(world)
@@ -312,7 +311,7 @@ func startWebhookServer() {
 		}
 
 		go func() {
-			log.Println("【Webhook 受信】設定リポジトリの更新を検知しました。Hot Reload を実行します")
+			componentLogger("webhook").Info("config repository webhook received; starting hot reload")
 			_, _ = applyGitOpsChanges()
 		}()
 
@@ -325,9 +324,9 @@ func startWebhookServer() {
 		port = "80"
 	}
 
-	log.Printf("Webhook サーバーを :%s で起動しました", port)
+	componentLogger("webhook").Info("webhook server started", "port", port)
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
-		log.Printf("Webhook サーバーエラー: %v", err)
+		componentLogger("webhook").Error("webhook server error", "err", err)
 	}
 }
 
@@ -348,32 +347,32 @@ func applyGitOpsChanges() (*ResolvedWorldConfig, error) {
 	repoDir := ConfigRepoDir
 
 	if out, err := exec.Command("git", "-C", repoDir, "pull", "origin", "main").CombinedOutput(); err != nil {
-		log.Printf("git pull 警告: %v (output: %s)", err, strings.TrimSpace(string(out)))
+		componentLogger("gitops").Warn("git pull returned error", "err", err, "output", strings.TrimSpace(string(out)))
 	}
 
 	yamlBytes, err := os.ReadFile(repoDir + "/worlds.yaml")
 	if err != nil {
-		log.Printf("worlds.yaml 読み取り失敗: %v", err)
+		componentLogger("gitops").Error("failed to read worlds.yaml", "err", err)
 		notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の読み取りに失敗しました: %v", err))
 		return nil, err
 	}
 
 	resolvedWorld, err := resolveWorldConfig(yamlBytes)
 	if err != nil {
-		log.Printf("【GitOps 検証エラー】%v", err)
+		componentLogger("gitops").Error("world config validation failed", "err", err)
 		notifyGitOpsError(fmt.Sprintf("`worlds.yaml` の事前検証に失敗したため、設定の反映をスキップしました。\n**エラー内容**: %v", err))
 		return nil, err
 	}
 
 	if !isGCEInstanceRunning() {
-		log.Printf("GCE が停止中のため、ゲーム内ルールのインジェクションをスキップしました (設定ワールド: %s)", resolvedWorld.ID)
+		componentLogger("gitops").Info("skipping rule application because instance is stopped", "world", resolvedWorld.ID)
 		notifyGitOpsInfo(fmt.Sprintf("サーバー停止中のため、`worlds.yaml` の変更（有効ワールド: %s）は次回起動時に反映されます。現在のワールドと異なる場合は起動後に切り替えが行われます。", resolvedWorld.DisplayLabel()))
 		return resolvedWorld, nil
 	}
 
 	previousWorldID, err := switchWorldIfNeeded(resolvedWorld)
 	if err != nil {
-		log.Printf("【GitOps ワールド切り替えエラー】%v", err)
+		componentLogger("gitops").Error("world switch failed", "world", resolvedWorld.ID, "err", err)
 		notifyGitOpsError(fmt.Sprintf("ワールド %s への切り替えに失敗しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
 		return resolvedWorld, err
 	}
@@ -385,19 +384,19 @@ func applyGitOpsChanges() (*ResolvedWorldConfig, error) {
 	readyCtx, readyCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer readyCancel()
 	if err := waitForBedrockServerReady(readyCtx, 3*time.Second, resolvedWorld.ID); err != nil {
-		log.Printf("【GitOps サーバー準備待機エラー】%v", err)
+		componentLogger("gitops").Error("bedrock server readiness wait failed", "world", resolvedWorld.ID, "err", err)
 		notifyGitOpsError(fmt.Sprintf("ワールド %s の起動完了待機中にエラーが発生しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
 		return resolvedWorld, err
 	}
 
 	batchScript := buildBatchSendCommandScript(resolvedWorld.Commands)
 	if _, err := executeRemoteCommandWithTimeout(batchScript, 60*time.Second); err != nil {
-		log.Printf("【Hot Reload 失敗】コマンド一括送信エラー: %v", err)
+		componentLogger("gitops").Error("failed to send rule batch commands", "world", resolvedWorld.ID, "err", err)
 		notifyGitOpsError(fmt.Sprintf("ワールド %s へのゲーム内ルール適用に失敗しました。\n**エラー内容**: %v", resolvedWorld.DisplayLabel(), err))
 		return resolvedWorld, err
 	}
 
-	log.Printf("【Hot Reload 完了】ワールド %s (%s) へ Gamerules を適用しました", resolvedWorld.Name, resolvedWorld.ID)
+	componentLogger("gitops").Info("world rules applied", "world", resolvedWorld.ID, "world_name", resolvedWorld.Name)
 	notifyGitOpsSuccess(resolvedWorld)
 	return resolvedWorld, nil
 }
