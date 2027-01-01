@@ -116,7 +116,7 @@ graph TD
 - **ファイアウォール設定 (`firewall.tf`)**:
   ポート`80/tcp`・`8080/tcp`（Cloudflare経由のGitHub Webhook受信用）、ポート`22/tcp`（GCP IAP `35.235.240.0/20`からのSSH用）、ポート`19132/tcp`（Minecraft Bedrock NetherNetシグナリング用）、ポート`19132/udp`・`19140-19155/udp`（Minecraft Bedrockゲーム通信用）、およびVPC内部通信（`10.128.0.0/9`）のINGRESS通信を許可。
 - **起動時自動ディザスタリカバリ ＆ NetherNet構成 (`minecraft-startup.sh`)**:
-  コンテナ起動時に永続ボリューム内の`/data/server.properties`から`level-name`と`level-seed`を読み取り（未作成時は`kiseki`）、`/data/worlds/<level-name>`が存在しない場合はGCSバケットから該当ワールドの最新バックアップアーカイブ（`world-data-<level-name>.tar.gz`、フォールバックとして`.tar.xz`）を自動ダウンロード・解凍して復旧。`itzg/minecraft-bedrock-server:latest`の最新イメージを`docker pull`（および不要なdanglingイメージを整理）した上で、GCEメタデータサーバーからインスタンスの外部IPv4アドレスを取得し、`TRANSPORT=nethernet`および`SERVER_UDP_PORTS="<external_ip>:19140-19155:19140-19155"`を指定してコンテナを起動。
+  コンテナ起動時に永続ボリューム内の`/data/server.properties`から`level-name`と`level-seed`を読み取り（未作成時は`kiseki`）、`/data/worlds/<level-name>`が存在しない場合はGCSバケットから該当ワールドの最新バックアップアーカイブ（`world-data-<level-name>.tar.gz`、フォールバックとして`.tar.xz`）を自動ダウンロード・解凍して復旧。`itzg/minecraft-bedrock-server:latest`の最新イメージを`docker pull`（および不要なdanglingイメージを整理）した上で、GCEメタデータサーバーからインスタンスの外部IPv4アドレスを取得し、`TRANSPORT=nethernet`・`SERVER_PUBLIC_IP="<external_ip>"`・`SERVER_UDP_PORTS="19140-19155"`を指定してコンテナを起動。
 - **コンテナログ容量制限 ＆ Cloud Logging転送**: Dockerドライバは`json-file`（`max-size=30m, max-file=3`）を維持してディスク枯渇を防ぎつつ、`minecraft01`のCOSメタデータ`google-logging-enabled = "true"`で`cos_containers`へ無料枠内で転送（`google-monitoring-enabled`は未設定）。起動時に`minecraft-startup.sh`でローカルの`/var/log/journal`を`64M / 7d`へ整理する。
 - **Podman / Docker / Native テストランナー (`test-terraform.sh`)**:
   - 公式コンテナイメージ（`docker.io/hashicorp/terraform:1.11.4`）を`podman` → `docker` → ネイティブ`terraform` CLIの順で自動選択し、同一のテストを実行可能。

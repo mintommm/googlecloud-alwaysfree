@@ -55,7 +55,7 @@ fi
 # NetherNet requires advertising the host external IPv4 address for WebRTC UDP candidate negotiation across Docker bridge NAT.
 EXTERNAL_IP=$(curl -fsSL -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip")
 
-# Always pull the latest image so updated property mappings (e.g. TRANSPORT, SERVER_UDP_PORTS) are applied on long-lived COS disks.
+# Always pull the latest image so updated property mappings (e.g. TRANSPORT, SERVER_PUBLIC_IP, SERVER_UDP_PORTS) are applied on long-lived COS disks.
 docker pull itzg/minecraft-bedrock-server:latest || true
 docker image prune -f || true
 
@@ -71,7 +71,8 @@ docker run -d -i \
     -v minecraft-data:/data \
     -e EULA=TRUE \
     -e TRANSPORT=nethernet \
-    -e SERVER_UDP_PORTS="$EXTERNAL_IP:19140-19155:19140-19155" \
+    -e SERVER_PUBLIC_IP="$EXTERNAL_IP" \
+    -e SERVER_UDP_PORTS="19140-19155" \
     -e ALLOW_LIST=true \
     -e ALLOW_LIST_USERS="${allow_list_users}" \
     -e LEVEL_NAME="$ACTIVE_WORLD" \

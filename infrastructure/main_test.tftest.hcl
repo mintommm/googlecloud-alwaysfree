@@ -99,8 +99,8 @@ run "verify_minecraft_bedrock_network_config" {
   }
 
   assert {
-    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e TRANSPORT=nethernet") && strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e SERVER_UDP_PORTS=\"$EXTERNAL_IP:19140-19155:19140-19155\"")
-    error_message = "startup-script に TRANSPORT=nethernet および SERVER_UDP_PORTS 設定が含まれていません"
+    condition     = strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e TRANSPORT=nethernet") && strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e SERVER_PUBLIC_IP=\"$EXTERNAL_IP\"") && strcontains(google_compute_instance.minecraft01.metadata["startup-script"], "-e SERVER_UDP_PORTS=\"19140-19155\"")
+    error_message = "startup-script に TRANSPORT=nethernet、SERVER_PUBLIC_IP、および SERVER_UDP_PORTS 設定が含まれていません"
   }
 
   assert {
