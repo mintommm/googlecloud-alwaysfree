@@ -42,7 +42,6 @@ var (
 	regexPlayerJoin   = regexp.MustCompile(`Player connected:\s+([^,]+)`)
 	regexPlayerLeft   = regexp.MustCompile(`Player disconnected:\s+([^,]+)`)
 	regexListCount    = regexp.MustCompile(`There are (\d+)/\d+ players online`)
-	regexDockerPrefix = regexp.MustCompile(`^(?:[0-9T:.\-+]+Z?\s+)?(?:stdout|stderr):\s*(.*)$`)
 	regexValidWorldID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	// Bedrock level-seed is a signed 64-bit integer; an empty value means "random".
 	regexValidWorldSeed = regexp.MustCompile(`^-?[0-9]*$`)
@@ -120,24 +119,6 @@ func main() {
 					Name:        "command",
 					Description: "実行するマインクラフトコマンド (先頭スラッシュは不要)",
 					Required:    true,
-				},
-			},
-		},
-		{
-			Name:        "logs",
-			Description: "マインクラフトサーバーの直近ログを Cloud Logging から安全に取得します",
-			Options: []*discordgo.ApplicationCommandOption{
-				{
-					Type:        discordgo.ApplicationCommandOptionInteger,
-					Name:        "lines",
-					Description: "取得する行数 (デフォルト: 15, 範囲: 5〜30)",
-					Required:    false,
-				},
-				{
-					Type:        discordgo.ApplicationCommandOptionString,
-					Name:        "query",
-					Description: "絞り込みキーワード (例: Steve, INFO, ERROR)",
-					Required:    false,
 				},
 			},
 		},

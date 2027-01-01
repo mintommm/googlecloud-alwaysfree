@@ -2,16 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
 
-	"cloud.google.com/go/logging/logadmin"
 	"github.com/bwmarrin/discordgo"
-	"google.golang.org/api/iterator"
 )
 
 // discordgo's internal reconnect can transiently drop DataReady; wait for 3 consecutive failures before forcing Close/Open or exiting for systemd recovery.
@@ -50,113 +47,6 @@ func startDiscordWatchdog(dg *discordgo.Session) {
 			consecutiveFailures = 0
 		}
 	}
-}
-
-// Cloud Logging delivers GCE syslog entries as string textPayload and Docker/Fluentd entries as structured jsonPayload.
-func extractCleanLogMessage(payload interface{}) string {
-	var rawText string
-
-	switch p := payload.(type) {
-	case string:
-		rawText = p
-	case map[string]interface{}:
-		if msg, ok := p["message"].(string); ok {
-			rawText = msg
-		} else if logStr, ok := p["log"].(string); ok {
-			rawText = logStr
-		} else {
-			b, _ := json.Marshal(p)
-			rawText = string(b)
-		}
-	default:
-		rawText = fmt.Sprintf("%v", p)
-	}
-
-	trimmed := strings.TrimSpace(rawText)
-	if matches := regexDockerPrefix.FindStringSubmatch(trimmed); len(matches) > 1 {
-		return strings.TrimSpace(matches[1])
-	}
-	return trimmed
-}
-
-func handleCloudLogsCommand(s *discordgo.Session, i *discordgo.InteractionCreate, lines int, keyword string) {
-	if lines <= 0 || lines > 30 {
-		lines = 15
-	}
-
-	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-	})
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		client, err := logadmin.NewClient(ctx, GCPProjectID)
-		if err != nil {
-			_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
-				Content: fmt.Sprintf("❌ Cloud Logging クライアント初期化失敗: %v", err),
-			})
-			return
-		}
-		defer client.Close()
-
-		filter := fmt.Sprintf(`resource.type="gce_instance" AND resource.labels.instance_id="%s"`, InstanceName)
-		if keyword != "" {
-			filter += fmt.Sprintf(` AND textPayload:"%s"`, keyword)
-		}
-
-		it := client.Entries(ctx, logadmin.Filter(filter), logadmin.NewestFirst())
-
-		var logs []string
-		for len(logs) < lines {
-			entry, err := it.Next()
-			if err == iterator.Done {
-				break
-			}
-			if err != nil {
-				componentLogger("discord").Error("cloud logging entry iteration failed", "err", err)
-				break
-			}
-
-			msg := extractCleanLogMessage(entry.Payload)
-			if msg == "" {
-				continue
-			}
-			timestamp := entry.Timestamp.In(jstLocation).Format("2006-01-02 15:04:05")
-			logs = append(logs, fmt.Sprintf("[%s] %s", timestamp, msg))
-		}
-
-		// logadmin.NewestFirst() fetches the most recent N entries; reverse them to display in chronological order.
-		for l, r := 0, len(logs)-1; l < r; l, r = l+1, r-1 {
-			logs[l], logs[r] = logs[r], logs[l]
-		}
-
-		logBlock := strings.Join(logs, "\n")
-		if logBlock == "" {
-			logBlock = "指定された条件に一致するログは見つかりませんでした。"
-		} else if len(logBlock) > 3800 {
-			logBlock = logBlock[len(logBlock)-3800:] + "\n...(文字数制限のため古いログを省略しました)"
-		}
-
-		title := fmt.Sprintf("📜 マインクラフト サーバーログ (直近 %d 行)", len(logs))
-		if keyword != "" {
-			title = fmt.Sprintf("📜 マインクラフト サーバーログ (絞り込み: \"%s\")", keyword)
-		}
-
-		_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
-			Embeds: []*discordgo.MessageEmbed{
-				{
-					Title:       title,
-					Description: fmt.Sprintf("```log\n%s\n```", logBlock),
-					Color:       0x3498db,
-					Footer: &discordgo.MessageEmbedFooter{
-						Text: "Cloud Logging API | 全ログは GCP コンソールで検索可能",
-					},
-				},
-			},
-		})
-	}()
 }
 
 func sanitizeMinecraftCommand(cmd string) string {
@@ -304,57 +194,44 @@ func interactionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		if cleanCmd == "" {
 			_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 				Type: discordgo.InteractionResponseChannelMessageWithSource,
-				Data: &discordgo.InteractionResponseData{Content: "❌ コマンドが空です。"},
+				Data: &discordgo.InteractionResponseData{
+					Content: "❌ コマンドが空です。",
+					Flags:   discordgo.MessageFlagsEphemeral,
+				},
 			})
 			return
 		}
 
+		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		})
+
 		go func() {
-			remoteCommand := fmt.Sprintf("sudo docker exec minecraft-bedrock send-command \"%s\"", cleanCmd)
+			remoteCommand := fmt.Sprintf("sudo docker exec minecraft-bedrock send-command %q", cleanCmd)
 			_, err := executeRemoteCommandGetStdout(remoteCommand)
 			if err != nil {
-				_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-					Type: discordgo.InteractionResponseChannelMessageWithSource,
-					Data: &discordgo.InteractionResponseData{
-						Embeds: []*discordgo.MessageEmbed{
-							{
-								Title:       "💻 コマンド送信失敗",
-								Description: fmt.Sprintf("実行者: %s\nコマンド: `%s`\nステータス: ❌ 送信失敗 (%v)", callerMention, cleanCmd, err),
-								Color:       0xe74c3c,
-							},
+				_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+					Embeds: []*discordgo.MessageEmbed{
+						{
+							Title:       "💻 コマンド送信失敗",
+							Description: fmt.Sprintf("実行者: %s\nコマンド: `%s`\nエラー: %v", callerMention, cleanCmd, err),
+							Color:       0xe74c3c,
 						},
 					},
 				})
 				return
 			}
 
-			_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-				Type: discordgo.InteractionResponseChannelMessageWithSource,
-				Data: &discordgo.InteractionResponseData{
-					Embeds: []*discordgo.MessageEmbed{
-						{
-							Title:       "💻 コマンド送信完了",
-							Description: fmt.Sprintf("実行者: %s\nコマンド: `%s`\nステータス: ✅ サーバーへ正常に送信されました", callerMention, cleanCmd),
-							Color:       0x3498db,
-						},
+			_, _ = s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+				Embeds: []*discordgo.MessageEmbed{
+					{
+						Title:       "💻 コマンド送信完了",
+						Description: fmt.Sprintf("実行者: %s\nコマンド: `%s`", callerMention, cleanCmd),
+						Color:       0x3498db,
 					},
 				},
 			})
 		}()
-
-	case "logs":
-		lines := 15
-		keyword := ""
-		if i.Type == discordgo.InteractionApplicationCommand {
-			for _, opt := range i.ApplicationCommandData().Options {
-				if opt.Name == "lines" {
-					lines = int(opt.IntValue())
-				} else if opt.Name == "query" {
-					keyword = opt.StringValue()
-				}
-			}
-		}
-		handleCloudLogsCommand(s, i, lines, keyword)
 
 	case "backup":
 		_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{

@@ -36,49 +36,6 @@ func TestSanitizeMinecraftCommand(t *testing.T) {
 	}
 }
 
-func TestExtractCleanLogMessage(t *testing.T) {
-	tests := []struct {
-		name     string
-		payload  interface{}
-		expected string
-	}{
-		{
-			name:     "GCE textPayload (Pure string)",
-			payload:  "[Server] Server started.",
-			expected: "[Server] Server started.",
-		},
-		{
-			name:     "Docker stdout prefix string",
-			payload:  "2026-08-17T06:30:15Z stdout: [Server] Server started.",
-			expected: "[Server] Server started.",
-		},
-		{
-			name: "Fluentd jsonPayload with message key",
-			payload: map[string]interface{}{
-				"message": "Player connected: PlayerOne",
-				"stream":  "stdout",
-			},
-			expected: "Player connected: PlayerOne",
-		},
-		{
-			name: "Docker jsonPayload with log key",
-			payload: map[string]interface{}{
-				"log": "Game rule keepinventory updated to true",
-			},
-			expected: "Game rule keepinventory updated to true",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := extractCleanLogMessage(tt.payload)
-			if got != tt.expected {
-				t.Errorf("extractCleanLogMessage() = %q, want %q", got, tt.expected)
-			}
-		})
-	}
-}
-
 func TestVerifyHMACSignature(t *testing.T) {
 	secret := "test_webhook_secret_key_12345"
 	payload := []byte(`{"ref":"refs/heads/main","commits":[{"message":"update worlds.yaml"}]}`)
