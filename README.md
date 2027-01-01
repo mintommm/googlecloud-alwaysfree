@@ -117,12 +117,14 @@ graph TD
 - **起動時自動ディザスタリカバリ ＆ NetherNet構成 (`minecraft-startup.sh`)**:
   コンテナ起動時に永続ボリューム内の`/data/server.properties`から`level-name`と`level-seed`を読み取り（未作成時は`kiseki`）、`/data/worlds/<level-name>`が存在しない場合はGCSバケットから該当ワールドの最新バックアップアーカイブ（`world-data-<level-name>.tar.gz`、フォールバックとして`.tar.xz`）を自動ダウンロード・解凍して復旧。`itzg/minecraft-bedrock-server:latest`の最新イメージを`docker pull`（および不要なdanglingイメージを整理）した上で、GCEメタデータサーバーからインスタンスの外部IPv4アドレスを取得し、`TRANSPORT=nethernet`および`SERVER_UDP_PORTS="<external_ip>:19140-19155:19140-19155"`を指定してコンテナを起動。
 - **コンテナログ容量制限 ＆ Cloud Logging転送**: Dockerドライバは`json-file`（`max-size=30m, max-file=3`）を維持してディスク枯渇を防ぎつつ、`minecraft01`のCOSメタデータ`google-logging-enabled = "true"`で`cos_containers`へ無料枠内で転送（`google-monitoring-enabled`は未設定）。
-- **Native / Rootless Podmanテストランナー (`test-terraform.sh`)**:
-  - 公式コンテナイメージ（`docker.io/hashicorp/terraform:1.11.4`）をRootless Podman上で実行、またはネイティブの`terraform` CLIで同一のテストを実行可能。
-  - リポジトリルートを`/workspace`へマウントし（`fmt -check`時は`:ro`）、`-backend=false`によりホスト改変とクレデンシャル漏洩を遮断しつつ`../apps/`配下のファイルハッシュ参照（`filesha1`）および`override_during = plan`を検証。
+- **Podman / Docker / Native テストランナー (`test-terraform.sh`)**:
+  - 公式コンテナイメージ（`docker.io/hashicorp/terraform:1.11.4`）を`podman` → `docker` → ネイティブ`terraform` CLIの順で自動選択し、同一のテストを実行可能。
+  - リポジトリルートを`/workspace`へマウントし（`fmt -check`時は`:ro`）、`-backend=false`および各`*.tftest.hcl`先頭の`mock_provider "google" {}`により、GCP認証情報なしで`../apps/`配下のファイルハッシュ参照（`filesha1`）および`override_during = plan`を検証。
 - **ネイティブ仕様アサーション (`*.tftest.hcl`)**:
   - `main_test.tftest.hcl`: バックアップバケット、ファイアウォール、デプロイ一時バケット、`minecraft01`のSSHメタデータ・サービスアカウントスコープ・NetherNetネットワーク設定・Cloud Logging有効化＆Monitoring無効化の検証（全6件）。
   - `moneyforwardme-to-bigquery_test.tftest.hcl`: BigQueryデータセット・テーブル・重複排除ビュー、Secret Manager、Cloud Runサービス、IAM最小権限、GCE `systemd timer`設定の検証（全5件）。
+- **CI 品質ゲート (`.github/workflows/ci.yml` ＆ デプロイ前検証)**:
+  - `push` / `pull_request` で Go（`go vet`・`go test -race`・Linux amd64 ビルド）、Python & Shell（`make test-moneyforwardme-to-bigquery`）、Terraform（`1.11.4`: `fmt -check`・`validate`・`test`）を並列実行し、`deploy-minecraft.yml` / `deploy-infra.yml` 側でもデプロイ前に検証を実行する。
 
 ---
 
@@ -134,7 +136,7 @@ graph TD
 # 全モジュールのテストを一括実行
 make test
 
-# モジュール別: Minecraft Controller (Go Bot: 22件)
+# モジュール別: Minecraft Controller (Go Bot: 24件)
 make test-minecraft-controller
 
 # モジュール別: マネーフォワードME to BigQuery (Python & Shell)
