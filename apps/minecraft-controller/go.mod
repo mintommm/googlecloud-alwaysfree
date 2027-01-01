@@ -1,6 +1,6 @@
 module github.com/mintommm/googlecloud-alwaysfree/apps/minecraft-controller
 
-go 1.26.4
+go 1.26.5
 
 require (
 	cloud.google.com/go/logging v1.19.1
